@@ -20,8 +20,6 @@ library(tidyverse)
 library(httr)
 library(jsonlite)
 library(leafem)
-library(mapview)
-library(nhdplusTools)
 library(here)
 library(arrow)
 library(clipr)
@@ -29,7 +27,8 @@ library(snotelr)
 library(mgcv)
 library(Metrics)
 library(glue)
-library(SHAPforxgboost)
+library(scoringRules)
+library(hydroGOF)
 
 ### ----- Helper functions ----- ###
 # Both helpers assume the three GAMs (q_doy_int, q_doy_swe, q_doy_swe_7d) are
@@ -594,50 +593,70 @@ toc_preds_swe_preds_26 <- toc_q_swe_26 %>%
 
 ```{r, fig.dim=c(14, 6), message = FALSE}
 
+
 crps_toc_26 <- map(seq(1:7),
     ~ toc_preds_swe_preds_26 %>% 
       mutate(date = date + days(.x-1)) %>% 
       filter(date == date_24h) %>%
       inner_join(., new_toc %>% select(date, mean_TOC)) %>% 
       mutate(horizon = .x) %>% 
-      summarize(mean_toc_pred_swe = mean(pred_doy_swe), 
-                mean_toc_q_doy_int = mean(pred_doy_int),
-                mean_toc_q_doy_swe_7 = mean(pred_doy_swe_7),
-                sd_toc_pred_swe = sd(pred_doy_swe),
-                sd_toc_q_doy_int = sd(pred_doy_int),
-                sd_toc_q_doy_swe_7 = sd(pred_doy_swe_7),
-                n = n(),
-                .by = c(horizon, date, mean_TOC))) %>% 
+      summarize(
+        ens_swe    = list(pred_doy_swe),
+        ens_int    = list(pred_doy_int),
+        ens_swe_7  = list(pred_doy_swe_7),
+        n = n(),
+        .by = c(horizon, date, mean_TOC)
+      )
+  ) %>% 
   bind_rows() %>% 
   filter(n > 10) %>% 
   rowwise() %>% 
-  mutate(crps_daily_swe = verification::crps(mean_TOC, c(mean_toc_pred_swe, sd_toc_pred_swe))$crps, 
-         crps_daily_int = verification::crps(mean_TOC, c(mean_toc_q_doy_int, sd_toc_q_doy_int))$crps, 
-         crps_daily_swe_7 = verification::crps(mean_TOC, c(mean_toc_q_doy_swe_7, sd_toc_q_doy_swe_7))$crps) %>% 
+  mutate(
+    crps_daily_swe   = crps_sample(y = mean_TOC, dat = ens_swe),
+    crps_daily_int   = crps_sample(y = mean_TOC, dat = ens_int),
+    crps_daily_swe_7 = crps_sample(y = mean_TOC, dat = ens_swe_7),
+    # ensemble means, needed to compute KGE later
+    mean_swe    = mean(ens_swe),
+    mean_int    = mean(ens_int),
+    mean_swe_7  = mean(ens_swe_7)
+  ) %>% 
   ungroup() %>% 
-  select(horizon, crps_daily_int, crps_daily_swe, crps_daily_swe_7, date)%>%
-  filter(!is.na(crps_daily_swe), !is.na(crps_daily_int))%>%
-  pivot_longer(cols = c(crps_daily_swe, crps_daily_int, crps_daily_swe_7), 
-               names_to = "model", 
-               values_to = "crps_daily") %>%
-  mutate(model = case_when(
-    model == "crps_daily_swe" ~ "DOY + Q + SWE 14d Model",
-    model == "crps_daily_int" ~ "DOY + Q Model", 
-    model == "crps_daily_swe_7" ~ "DOY + Q + SWE 7d Model"
-  ),
-  horizon_label = paste("Horizon:", horizon, "days"), 
-  model = factor(model, levels = c("DOY + Q Model", "DOY + Q + SWE 14d Model", "DOY + Q + SWE 7d Model")))
+  select(horizon, date, mean_TOC,
+         crps_daily_int, crps_daily_swe, crps_daily_swe_7,
+         mean_int, mean_swe, mean_swe_7) %>%
+  filter(!is.na(crps_daily_swe), !is.na(crps_daily_int)) %>%
+  pivot_longer(
+    cols = c(crps_daily_swe, crps_daily_int, crps_daily_swe_7),
+    names_to = "model",
+    values_to = "crps_daily"
+  ) %>%
+  # bring along the matching ensemble mean for each model, for KGE
+  mutate(
+    ens_mean = case_when(
+      model == "crps_daily_swe"   ~ mean_swe,
+      model == "crps_daily_int"   ~ mean_int,
+      model == "crps_daily_swe_7" ~ mean_swe_7
+    ),
+    model = case_when(
+      model == "crps_daily_swe"   ~ "DOY + Q + SWE 14d Model",
+      model == "crps_daily_int"   ~ "DOY + Q Model", 
+      model == "crps_daily_swe_7" ~ "DOY + Q + SWE 7d Model"
+    ),
+    horizon_label = paste("Horizon:", horizon, "days"), 
+    model = factor(model, levels = c("DOY + Q Model", "DOY + Q + SWE 14d Model", "DOY + Q + SWE 7d Model"))
+  ) %>%
+  select(-mean_swe, -mean_int, -mean_swe_7)
+
+
+
 
 crps_toc_26_plot <- crps_toc_26%>%
  ggplot(., aes(x = horizon, y = crps_daily)) +
   geom_boxplot(aes(group = horizon)) +
-  #geom_hline(data = actual_mae_2026, aes(yintercept = crps_daily), linetype = "dashed", size = 1) +
-  #geom_dotplot( aes(fill = model, group = horizon),binaxis = "y", stackdir = "center", dotsize = 0.5, position = position_dodge(width = 0.5)) +
   theme_bw(base_size = 20) +
   facet_wrap(~ model) +
   labs(y = chem_expressions$crps_toc,
        x = "Forecast Horizon (Days)")+
-       #title = paste0("CRPS for intake TOC forecast Spring 2026 (n = ", nrow(new_toc), ")"))+
   scale_x_continuous(n.breaks = 7) +
   ROSS_theme +
   theme(axis.title = element_text(size = 16), 
@@ -653,42 +672,105 @@ ggsave(here("docs/uclp_dss/figs/forecast_toc/", "toc_crps_2026.png"),
        dpi = 300)
 ```
 
+
+## Repeat plot for each month during snowmelt (4-6)
+```{r}
+crps_toc_26%>%
+  filter(month(date) %in% c(4,5,6))%>%
+  ggplot(., aes(x = horizon, y = crps_daily)) +
+  geom_boxplot(aes(group = horizon)) +
+  facet_grid(  model ~ lubridate::month(date, abbr = T,label = T)  ) +
+  labs(title = paste0("CRPS for intake TOC forecast Spring 2026 (n = ", nrow(new_toc), ")"), 
+       y = chem_expressions$crps_toc, 
+       x = "Forecast Horizon (Days)")+
+  ROSS_theme +
+  scale_x_continuous(n.breaks = 7) +
+  theme(axis.title = element_text(size = 16), 
+        axis.text = element_text(size = 14),
+        strip.text = element_text(size = 16, face = "bold"), 
+        strip.text.y = element_text(angle = -90)
+  )
+
+ggsave(here("docs/uclp_dss/figs/forecast_toc/", "toc_crps_2026_monthly.png"), 
+       width = 14, 
+       height = 10, 
+       dpi = 500)
+```
+
+## KGE 
+```{r}
+# --- KGE computed separately, one value per horizon x model ---
+kge_toc_26 <- crps_toc_26 %>%
+  summarize(
+    kge = KGE(sim = ens_mean, obs = mean_TOC),
+    .by = c(horizon, horizon_label, model)
+  )
+ggplot(kge_toc_26, aes(x = horizon, y = kge)) +
+  geom_line(aes(color = model), size = 1.5) +
+  geom_point(aes(color = model), size = 3) +
+  scale_color_manual(values = c("#1B9E77", "#D95F02", "#7570B3")) +
+  labs(
+    title = "Kling-Gupta Efficiency (KGE) for Intake TOC Forecasts in Spring 2026",
+    x = "Forecast Horizon (Days)",
+    y = "KGE"
+  ) +
+  ROSS_theme+
+  theme(legend.position = "bottom")
+
+kge_toc_26 <- crps_toc_26 %>%
+  mutate(month = lubridate::month(date, label = TRUE, abbr = TRUE)) %>%
+  summarize(
+    n   = sum(!is.na(ens_mean) & !is.na(mean_TOC)),
+    kge = if (n >= 3 && sd(ens_mean, na.rm = TRUE) > 0 && sd(mean_TOC, na.rm = TRUE) > 0) {
+      KGE(sim = ens_mean, obs = mean_TOC)
+    } else NA_real_,
+    .by = c(horizon, model, month)
+  )
+## Make one plot for each month
+kge_toc_26%>%
+  filter(month %in% c("Apr", "May", "Jun")) %>%
+ggplot(., aes(x = horizon, y = kge)) +
+  geom_line(aes(color = model), size = 1.5) +
+  geom_point(aes(color = model), size = 3) +
+  geom_hline(yintercept = -0.41, linetype = "dashed", color = "red") +
+  scale_color_manual(values = c("#1B9E77", "#D95F02", "#7570B3")) +
+  facet_wrap(~month) +
+  labs(
+    title = "Kling-Gupta Efficiency (KGE) for Intake TOC Forecasts in Spring 2026",
+    x = "Forecast Horizon (Days)",
+    y = "KGE"
+  ) +
+  ROSS_theme+
+  theme(legend.position = "bottom")
+
+```
+
 ## CRPSS 
 To compute the CRPSS, we need to calculate the CRPS for a baseline model. In this case, we will use a simple baseline model that predicts the mean TOC value for each day of the year (DOY) based on historical data. We will then compare the CRPS of our forecast models to this baseline model.
 
 ```{r, fig.dim=c(14, 6), message = FALSE}
-
-TOC_baseline <- fc_intake%>%
-  mutate(doy = yday(date))%>%
-  group_by(doy) %>%
-  summarize(baseline_pred_mean_toc = mean(mean_TOC, na.rm = TRUE), 
-            baseline_pred_sd_toc = sd(mean_TOC, na.rm = TRUE), 
-            n = n())%>%
-  ungroup()%>%
-  #if SD is missing, grab the mean sd across the dataset
-  mutate(baseline_pred_sd_toc = if_else(is.na(baseline_pred_sd_toc), 
-                                        mean(baseline_pred_sd_toc, na.rm = TRUE), 
-                                        baseline_pred_sd_toc))
-
+#build historical persistence errors, per horizon and doy
+persistance_forecast <- new_toc %>%
+  select(forecast_generation_date = date, persist_pred = mean_TOC) %>%
+  # expand each generation date into 7 horizon rows
+  crossing(horizon = 1:7) %>%
+  mutate(date = forecast_generation_date + days(horizon),  # the target/forecasted date
+         doy = yday(date)) %>%
+  # bring in the actual observed value on the target date, if it exists
+  left_join(new_toc %>% select(date, mean_TOC), by = "date")%>%
+  filter(!is.na(mean_TOC))%>%
+  select(date, forecast_generation_date, horizon, persist_pred, mean_TOC) 
 
 
-crps_baseline_mapped <- new_toc %>%
-  select(date, mean_TOC) %>%
-  mutate(doy = yday(date)) %>%
-  inner_join(TOC_baseline, by = "doy") %>%
-  rowwise() %>%
-  mutate(
-    crps_baseline = verification::crps(mean_TOC, c(baseline_pred_mean_toc, baseline_pred_sd_toc))$crps
-  ) %>%
-  ungroup() %>%
-  select(date, crps_baseline)
+crps_persistence_mapped <- persistance_forecast %>%
+summarize( crps_persistence = mae(mean_TOC, persist_pred), .by = c(horizon, date))
 
 #Join the baseline CRPS with forecast models and compute skill metrics
 crps_skill_results <- crps_toc_26%>%
-  inner_join(crps_baseline_mapped, by = "date") %>%
+  inner_join(crps_persistence_mapped, by = c("date", "horizon")) %>%
   mutate(
-    crps_skill_score = 1 - (crps_daily / crps_baseline),
-    crps_raw_diff = crps_daily - crps_baseline
+    crps_skill_score = 1 - (crps_daily / crps_persistence),
+    crps_raw_diff = crps_daily - crps_persistence
   )
 
 crps_skill_2026_plot <- crps_skill_results %>%
@@ -707,10 +789,10 @@ stat_summary(
   geom_hline(yintercept = 1, linetype = "dashed", color = "green4") +
   facet_wrap(~ model) +
   labs(
-    y = "CRPS Skill Score\n(DOY Baseline vs. GAMs)",
+    y = "CRPS Skill Score\n(Persistence vs. GAMs)",
     x = "Forecast Horizon (Days)",
     title = paste0("CRPS Skill Score for intake TOC forecast 2026 Data (n = ", nrow(new_toc), ")"), 
-    caption = "CRPS Skill Scores are calculated as 1 - (CRPS_forecast / CRPS_baseline). A score of 0 indicates no skill, while a score of 1 indicates perfect skill."
+    caption = "CRPS Skill Scores are calculated as 1 - (CRPS_forecast / CRPS_persistence). A score of 0 indicates no skill, while a score of 1 indicates perfect skill."
   ) +
   ROSS_theme +
   theme(
@@ -723,50 +805,39 @@ stat_summary(
 crps_skill_2026_plot
 ```
 
-
-## Mean Error
-
-```{r, fig.dim=c(14, 6) }
-
-bias_by_horizon_toc_26 <- plot_data_26 %>%  
-  filter(horizon %in% 1:7) %>% 
-  group_by(date, date_24h, horizon, mean_TOC, model) %>%
-  summarize(ens_mean = mean(pred_TOC), .groups = "drop") %>%
-  group_by(horizon, model) %>%
-  summarize(
-    ME   = mean(ens_mean - mean_TOC),
-    MAE  = mean(abs(ens_mean - mean_TOC)),
-    RMSE = sqrt(mean((ens_mean - mean_TOC)^2)),
-    n    = n(),
-    .groups = "drop"
-  )
-
-bias_by_horizon_toc_26_plot <- ggplot(bias_by_horizon_toc_26, aes(x = horizon, y = ME)) +
-  geom_point(aes(color = model), fill = "steelblue") +
-  geom_line(aes(group = model, color = model), linewidth = 1) +
-  geom_hline(yintercept = 0, linetype = "dashed") +
-  theme_bw(base_size = 14) +
-  scale_color_manual(
-    name = "Model",
-    values = c("DOY + Q Model" = "#FFCA3A", 
-               "DOY + Q + SWE 14d Model" = "#256BF5", 
-               "DOY + Q + SWE 7d Model" = "#FF5733")
+### Post April 15th
+```{r}
+crps_skill_2026_plot_later_period <- crps_skill_results %>%
+  filter(date >= "2026-04-15") %>%
+  filter(horizon <= 7 & crps_skill_score > -5) %>%
+  ggplot(aes(x = factor(horizon), y = crps_skill_score)) +
+  geom_violin()+
+stat_summary(
+    fun = "median", 
+    geom = "point", 
+    shape = 18, 
+    size = 3, 
+    fill = "#FFCA3A",
+    position = position_dodge(width = 0.9)
   ) +
-    scale_x_continuous(n.breaks = 7) +
-
-labs(
-    x = "Forecast Horizon (days)",
-    y = bquote("Mean Error "~ .(chem_expressions$mgL[[1]])),
-    #title = "TOC Forecast Bias by Horizon", 
-    #subtitle = paste0("Spring 2026 (n = ", nrow(new_toc), ")")
-  )+
-    theme(axis.title = element_text(size = 16), 
-        axis.text = element_text(size = 14),
-        strip.text = element_text(size = 16, face = "bold"), 
-        strip.text.y = element_text(angle = -90)
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "green4") +
+  facet_wrap(~ model) +
+  labs(
+    y = "CRPS Skill Score\n(Persistence vs. GAMs)",
+    x = "Forecast Horizon (Days)",
+    title = paste0("CRPS Skill Score for intake TOC forecast 2026 Data after April 15, 2026 (n = ", nrow(new_toc), ")"), 
+    caption = "CRPS Skill Scores are calculated as 1 - (CRPS_forecast / CRPS_persistence). A score of 0 indicates no skill, while a score of 1 indicates perfect skill."
+  ) +
+  ROSS_theme +
+  theme(
+    axis.title = element_text(size = 16), 
+    axis.text = element_text(size = 14),
+    strip.text = element_text(size = 16, face = "bold"), 
+    strip.text.y = element_text(angle = -90)
   )
-bias_by_horizon_toc_26_plot
 
+crps_skill_2026_plot_later_period
 ```
 
 
@@ -825,6 +896,11 @@ real_time_preds_2026 %>%
     subtitle = "Shaded area represents 10th-90th percentile range of ensemble predictions"
   )+
   ROSS_theme
+
+ggsave(here("docs/uclp_dss/figs/forecast_toc/", "toc_forecast_2026_timeseries.png"), 
+       width = 14, 
+       height = 10, 
+       dpi = 500)
 ```
 
 
