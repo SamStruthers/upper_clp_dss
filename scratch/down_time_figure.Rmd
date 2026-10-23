@@ -1,0 +1,231 @@
+---
+title: "Sensor Uptime"
+author: "Sam Struthers-CSU"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+source("src/setup_libraries.R")
+source("src/setup_ross_theme.R")
+set.seed(123)
+
+sites_oi <- c("chd", "pfal", "sfm", "pbd", "pman", "pbr")
+param_oi <- c("Depth", "Temperature","Specific Conductivity", "DO" ,"pH", "Turbidity", "Chl-a Fluorescence","FDOM Fluorescence" )
+site_names <- tibble(
+  site = c("chd", "pfal", "sfm", "pbd", "pman", "pbr"),
+  natural_name = c("Chambers Outflow", "Poudre Falls", "South Fork", "Canyon Mouth", "Manners Bridge", "Poudre Below Rustic")
+)
+```
+
+# Read in the dashboard sensor data
+
+```{r cars}
+data_repo_url <- "https://github.com/rossyndicate/uclp_dashboard/raw/main/data/"
+snapshot_url <- paste0(data_repo_url, "data_backup.parquet")
+
+dashboard_data <- arrow::read_parquet(snapshot_url)%>%
+  filter(DT_round >= as.Date("2026-01-01"))%>%
+  filter(site %in% sites_oi)%>%
+  filter(sonde_employed != 1)%>%
+  filter(parameter %in% param_oi)%>%
+  select(DT_round, site, mean, parameter)
+
+dashboard_data%>%
+  filter(site == "chd")%>%
+ggplot(., aes(x = DT_round, y = mean, color = site)) +
+  geom_point() +
+  facet_wrap(~parameter, scales = "free_y")
+
+```
+
+# Read in the actual sensor data from logs
+
+```{r }
+real_files <- list.files(path = "data/raw/sensor/manual_data_verification/2026_cycle/hydro_vu_pull/flagged_data/", full.names = T)%>%
+  #keep those with site_oi in the name
+  grep(paste(sites_oi, collapse = "|"),x = ., value = T )
+
+real_data <- map_dfr(real_files, ~read_parquet(.x))%>%
+  filter(parameter %in% param_oi)
+  
+```
+
+# Join the two datasets and compare the uptime
+Uptime is defined as the percentage of time that the sensor is reporting data (ie `mean` is not NA)
+
+```{r}
+
+perc_uptime <- real_data%>%
+  left_join(dashboard_data%>%rename(mean_dashboard = mean), by = c("DT_round", "site", "parameter"))%>%
+  mutate(date = as_date(DT_round))%>%
+  group_by(site, parameter, date)%>%
+  #get the number of non NA values for each day from mean and mean_dashboard
+  summarize(
+    # Count rows where 'mean' exists AND 'mean_dashboard' is missing or NaN
+    n_down = sum(!is.na(mean) & !is.nan(mean) & (is.na(mean_dashboard) | is.nan(mean_dashboard))),
+    
+    # Count rows where 'mean' exists ( total expected valid sensor readings )
+    n_expected = sum(!is.na(mean) & !is.nan(mean)),
+    n_total = n(),
+    
+    # Calculate uptime (percentage of valid expected readings that were present on the dashboard)
+    n_up = sum(!is.na(mean) & !is.nan(mean) & !is.na(mean_dashboard) & !is.nan(mean_dashboard)),
+    perc_uptime = if_else(n_expected > 0, (n_up / n_expected) * 100, NA_real_),
+    .groups = "drop"
+  ) 
+
+#make a heatmap of uptime, facet by site and row is parameter
+perc_uptime%>%
+  filter(site %nin% c("pman", "pbr"))%>%
+  mutate(parameter = factor(parameter, levels = rev(param_oi)))%>%
+  mutate(perc_uptime = ifelse(perc_uptime == 0, NA_real_, perc_uptime))%>%
+  left_join(site_names, by = c("site"))%>%
+  mutate(natural_name = factor(natural_name, levels = site_names$natural_name))%>%
+ggplot(., aes(x = date, y = parameter, fill = perc_uptime)) +
+  geom_tile() +
+  scale_fill_viridis_c(option = "plasma", na.value = "grey50") +
+  facet_wrap(~natural_name, ncol = 2) +
+  labs(title = "Sensor Uptime Heatmap",
+       x = "Date",
+       y = "Parameter",
+       fill = "Uptime (%)") +
+  ROSS_theme+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+            
+            
+ggsave(here("docs/uclp_dss/figs/dashboard_uptime_heatmap_2026.png"), width = 12, height = 8, dpi = 300)
+
+```
+
+# Down Days function used for identifying days with poor sensor performance
+This is used in PWQN reports and is not used in this case but maybe could be later on?
+
+
+```{r}
+
+plot_down_days <- function(sensor_df, year_oi){
+  
+  year_data <- sensor_df %>%
+    filter(year(DT_round) == year_oi)
+  
+  if(nrow(year_data) == 0){
+    stop(paste("No data available for year:", year_oi))
+  }
+  
+  if("user_flag" %in% names(year_data)){
+    flag_col = "user_flag"
+  }else{
+    flag_col = "auto_flag"
+    year_data <- year_data %>%
+      mutate(
+      #if verification status doesn't exist, make a new column where it is NA if there is no mal flag, and "OMIT" if there is a mal flag
+           verification_status = ifelse(!is.na(mal_flag), "OMIT", NA))
+  }
+  
+  
+  down_days_all_data <- year_data %>%
+    filter(!parameter %in% c("Depth", "FDOM Fluorescence", "Chl-a Fluorescence")) %>%
+    filter(site %in% c("bellvue", "salyer", "udall", "riverbend", "cottonwood",
+                       "elc", "archery", "riverbluffs")) %>%
+    mutate(site_id = as.numeric(factor(site, levels = c("bellvue", "salyer", "udall", "riverbend", "cottonwood",
+                                                        "elc", "archery", "riverbluffs")))) %>%
+    mutate(date = as_date(DT_join))
+  
+  flag_sym <- sym(flag_col)
+  
+  counts <- down_days_all_data %>%
+    # Use !!flag_sym to evaluate the variable holding the column name
+    filter(!is.na(!!flag_sym)) %>%                
+    filter(grepl("sonde unsubmerged|outside of sensor specification range|sensor malfunction|sonde burial", !!flag_sym) | 
+             #Look for excessive drift flags with high turbidity values as a proxy for biofouling
+             (parameter == "Turbidity" & grepl("drift", !!flag_sym) & mean >= 40)|
+             #Calibration Errors where the data had to be removed
+             (grepl("calibration error", !! flag_sym) & verification_status == "OMIT") |
+             #When data was omitted
+             (verification_status == "OMIT")
+    ) %>%
+    filter(!is.na(mean)) %>%
+    group_by(site, site_id, parameter, date) %>%
+    summarize(total = n(), .groups = "drop_last") %>%
+    filter(total >= 64) %>%
+    ungroup() %>%
+    distinct(site, site_id, date)
+  
+  counts_p2 <- down_days_all_data%>%
+    filter(parameter == "Temperature") %>%
+    filter(is.na(mean)) %>%
+    group_by(site, site_id, parameter, date) %>%
+    summarize(total = n()) %>%
+    filter(total >= 64) %>%
+    ungroup() %>%
+    select(site, site_id, date) %>%
+    bind_rows(counts) %>%
+    distinct(site, site_id, date)
+  
+  total_days <- down_days_all_data%>%
+    distinct(site, date) %>%
+    group_by(site) %>%
+    summarize(days = n()) %>%
+    left_join(., counts_p2 %>% group_by(site) %>% summarize(bad_days = n()))
+  
+  days <- total_days %>%
+    mutate(bad_days_tot = ifelse(is.na(bad_days), 0, bad_days)) %>%
+    mutate(perc_days_tot = 100 * (bad_days_tot / days))
+  
+  # new site names
+  site_order <- setdiff(site_names$natural_name, "Canyon Mouth")
+  
+  # get date range
+  date_range <- range(down_days_all_data$date)
+  
+  complete <- expand.grid(date = seq(date_range[1], date_range[2], by = "day"),
+                          natural_name = site_order) %>%
+    mutate(natural_name = factor(natural_name,
+                                 levels = rev(site_order)))
+  
+  counts <- counts_p2 %>%
+    left_join(site_names, by = c("site")) %>%
+    # add factor levels for site ordering
+    mutate(natural_name = factor(natural_name,
+                                 levels = rev(site_order)))
+  #plot theme
+  plot_theme <- theme_bw(base_size = 24) +
+    theme(text = element_text(size = 20),
+          axis.text.x = element_text(angle = 45, hjust = 1, size = 15),
+          legend.position = "none",
+          plot.margin = unit(c(0.5, 0.5, 0.5, 0.5), "cm"))
+  
+  color_palette <- c("#185BB4", "#009DD1", "#00F5DC", "#00F0C0",
+                     "#00D684", "#00BD48", "#00DB58", "#0FFF6B")
+  message(paste0("The PWQN was down for ", nrow(counts), " site days across the ", length(site_order), " sites."))
+  
+  message(paste0("The percentage of down days across the network was ", round((nrow(counts)/nrow(complete))*100, 1), "% (of ", nrow(complete), " total site days)."))
+  
+  ggplot() +
+    # add full dataset as invisible points to maintain data structure
+    geom_point(data = complete,
+               aes(x = date, y = natural_name),
+               color = "transparent") +
+    geom_point(data = counts,
+               aes(x = date, y = natural_name, color = natural_name),
+               size = 3) +
+    scale_x_date(limits = date_range,
+                 date_breaks = "1 month",
+                 date_labels = "%b") +
+    scale_y_discrete(limits = rev(site_order)) +
+    scale_color_manual(values = rev(color_palette)) +
+    labs(x = "Date", y = NULL,
+         title = paste0("PWQN Down Days for ", year_oi),
+         subtitle = paste0("Total site days: ", nrow(counts), " across the ", length(site_order), " sites.")
+    ) +
+    plot_theme
+  
+  
+}
+
+```
+
+
+
