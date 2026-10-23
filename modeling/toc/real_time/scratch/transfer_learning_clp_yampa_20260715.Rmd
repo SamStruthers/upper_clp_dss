@@ -1,0 +1,409 @@
+---
+title: "Testing TOC preds on Yampa data - ROSS Only Simple Model"
+author: " Sam Struthers-ROSSyndicate"
+date: "2025-08-01"
+output: html_document
+---
+
+# Set Up
+
+## Package Load
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+source("src/setup_libraries.R")
+source("src/setup_ross_theme.R")
+
+set.seed(123)
+#set version for saving (update when changes are significant)
+version = "20260715"
+# function to apply sensor transformations for TOC modeling
+source("src/sensor_qaqc/apply_fdom_corrections.R")
+#function to apply training scale
+source("src/modeling/apply_training_scale.R")
+# function to tune xgboost hyperparameters
+source("src/modeling/xgboost_hyperparameter_tuning.R")
+#function to plot performance of each fold
+source("src/plotting/plot_tv_fold_perf.R")
+#function to plot performance of each fold
+source("src/plotting/plot_tvt_fold_perf.R")
+#function to plot performance of each fold
+source("src/plotting/plot_train_test_ensemble_perf.R")
+#function to apply bias correction
+source("src/modeling/apply_ml_bias_correction.R")
+#load grab sample data function
+source("src/collation/load_grab_sample_data.R")
+#function to plot model timeseries
+source("src/plotting/plot_model_timeseries.R")
+```
+
+
+## Load in Models
+```{r}
+# Load in the trained models
+ full_model <-  map(1:4, ~{
+    list(
+      model = xgb.load(file.path("data/derived/models/TOC_realtime/in_dev", paste( "ross_only_toc_xgboost_model_fold", .x, "_", version, ".ubj", sep = "")))
+    )
+   })
+```
+
+
+## Read in matchup dataset with Virridy Samples
+
+Matchup dataset is created in 02_sensor_grab_matchup, where we match data from the sensors with each available lab-anlyzed TOC sample. In this script we will use the dataset that also contains the Virridy Yampa Samples. 
+
+```{r}
+#Read in the matchup set with our CLP samples
+matchup_dataset_clp <- read_parquet(here("data","derived", "matchup_datasets", "parsed_toc_sensor_20260715.parquet"))
+
+matchup_dataset <- list.files(here("data","derived", "matchup_datasets"), pattern = "parsed_toc_sensor_virridy_clp_", full.names = TRUE)%>%
+  tail(1)
+
+# Read in all matches data
+yampa_data <- read_csv(file = matchup_dataset, show_col_types = F) %>%
+  filter(collector == "Virridy")%>%
+  apply_fdom_corrections()%>%
+  select(-c( FDOM_corr_25C, FDOM_turb_corr, FDOM_corr_25c:hourly_canyon_flow_cfs))%>%
+  #remove NAs
+  filter(!is.na(TOC))%>%
+  rename(canyon_mouth_daily_flow_cfs = daily_canyon_flow_cfs)%>%
+  mutate(clean_sensor_datetime = parse_date_time(sensor_datetime, orders = c("%Y-%m-%d %H:%M:%S", "%m/%d/%y %H:%M","%Y-%m-%d" )))%>%
+  mutate(sensor_datetime = force_tz(clean_sensor_datetime, tzone = 'MST'), 
+         month = lubridate::month(sensor_datetime), 
+         doy = yday(sensor_datetime),
+         sin_doy =  sin(2 * pi * doy / 365), 
+         basin = if_else(collector == "Virridy", "Yampa", "Poudre"), 
+         fdom_x_turb = FDOMc * Turbidity)%>%
+  mutate(date = as.Date(sensor_datetime)) %>%
+  select(-canyon_mouth_daily_flow_cfs)
+
+
+yampa_data_w_flow <- yampa_data%>%
+  ## Adding in flow for Yampa Samples
+# Chose YAMSTECO as it has it accumulates the majority of the basin's flow but is not severly impacted by diversions. This will be tested as our "daily_canyon_flow_cfs" feature in the model.
+# https://dwr.state.co.us/Tools/Stations/YAMSTECO?params=DISCHRG
+  left_join(
+    #use CDSSR to read in flow data for yampa
+    get_telemetry_ts(abbrev = "YAMSTECO", 
+                     parameter = "DISCHRG",
+                     start_date = as.character(as.Date(min(yampa_data$sensor_datetime)) + days(1)),
+                     end_date = as.character(as.Date(max(yampa_data$sensor_datetime)) + days(1)),
+                     timescale = "day",
+                     api_key = NULL) %>%
+      select(date = datetime, canyon_mouth_daily_flow_cfs = meas_value),
+    by = c( "date")
+  )
+
+all_matches <- matchup_dataset_clp %>% 
+  rename(id = site)%>%
+  mutate(basin = if_else(id %in% c("salyer", "udall", "riverbend", "cottonwood", "elc", "archery", "riverbluffs"),  "Lower Poudre", "Upper Poudre"))%>%
+  # add in new yampa data
+  bind_rows(yampa_data_w_flow)
+
+```
+
+## Define ID Columns, Target, and Features
+
+```{r}
+# ID columns to keep to use later on 
+id_cols <- c("Date", "id","site", "DT_hourly_round", "sensor_datetime",  "collector","basin")
+#What we want to predict
+target <- "TOC"
+# Get feature columns from complete sensor data but remove id cols and target
+features <- xgb.importance(full_model[[1]]$model)$Feature
+
+```
+
+## Create Scaling Parameters & Normalize Data
+We do not have access to the full sensor dataset for the Yampa sites, so we will use the scaling parameters from the complete Poudre sensor dataset to normalize the matchup data. This may yield some out of samples results when we apply the model to the Yampa data. 
+
+```{r}
+# Apply scaling to dataset
+all_matches_norm <- all_matches %>%
+  #Only keep columns that would be in the complete sensor dataset
+  select(any_of(id_cols), any_of(features), any_of(target))%>%
+  #apply normalization 
+  apply_training_scale(
+    new_data = .,
+    features = features,
+    scaling_params = read_parquet(file  =  "data/derived/model_scaling_parameters/scaling_params_toc_20260715.parquet")
+  )%>%
+  #remove any columns with NAs
+  na.omit()%>%
+  #remove any features with values > 1
+  filter_at(vars(all_of(features)), all_vars(. <= 1))
+
+```
+
+# TOC + Feature relationships
+
+```{r}
+
+all_matches_norm %>%
+  select(any_of(features), TOC, collector)%>%
+  pivot_longer(cols = -c(TOC, collector), names_to = "feature", values_to = "value")%>%
+  ggplot(aes(x = value, y = TOC, color = collector))+
+    geom_point(alpha = 0.5)+
+    facet_wrap(~feature, scales = "free")+
+    labs(x = "Feature Value (normalized)", y = "TOC (mg/L)", title = "TOC vs. Sensor Features", subtitle = "Normalized Feature Values")+
+    theme_bw()+
+    theme(strip.background = element_rect(fill = "lightgray"), strip.text = element_text(size = 10))
+
+```
+
+
+## Create Holdout Dataset
+
+```{r}
+
+yampa_testing <- all_matches_norm %>%
+  filter(basin == "Yampa")
+
+# Create testing set from 2025 data at specific sites
+testing <- all_matches_norm %>%
+  filter((year(sensor_datetime) == 2026 ))
+# Create training/validation set
+train_val <- all_matches_norm %>%
+  anti_join(testing)%>%
+  anti_join(yampa_testing)%>%
+  mutate(fold_id = case_when( id %in% c("sfm","elc","udall" ,"salyer") ~ 1, 
+                              id %in% c("pbd", "lbea", "riverbend", "pbr") ~ 2,
+                              id %in% c("chd", "archery", "joei", "pman") ~ 3,
+                              id %in% c("pfal","penn", "cottonwood","riverbluffs", "cbri") ~ 4
+  ))
+
+```
+
+
+# Evaluate on Yampa Test Samples
+
+## Fold performance
+```{r}
+### Individual folds
+yampa_plots<- map(1:4, ~{
+    plot_tvt_fold_perf(train_val, yampa_testing, fold_set = .x, fold_model = full_model[[.x]]$model, target_col = "TOC", units = "mg/L", subtitle_arg = paste0("Model Version:" , version, " Test Set: Yampa Samples"))
+})
+yampa_plots
+
+  # ggsave(glue(here("docs", "uclp_dss", "figs", "toc_modeling", "performance", "ross_only_model_fold_{i}.png")),
+  #        plot = p, width = 10, height = 6, dpi = 500)
+
+```
+
+### All folds together
+
+```{r}
+# Single plot with all folds
+wrap_plots(yampa_plots, ncol = 2, guides = "collect") &
+  theme(legend.position = "bottom")
+ggsave(here("docs","uclp_dss", "figs", "realtime_toc_modeling","performance",paste0("ross_only_yampa_model_all_folds_TVT", version, ".png")),
+       width = 14, height = 8, dpi = 500)
+```
+
+### Ensemble
+
+```{r}
+ensemble <- plot_train_test_ensemble_perf(train_val_df = train_val,
+                                   test_df = yampa_testing,
+                                   fold_models = map(full_model, "model"),
+                                   target_col = "TOC",
+                                   units = "mg/L",
+                                   title_arg = "Yampa Samples Ensemble Predictions (Mean ± Range across folds)",
+                                   subtitle_arg = paste0("Model Version: ", version))
+plot(ensemble)
+
+ggsave(here("docs","uclp_dss", "figs", "realtime_toc_modeling", "performance", paste0("ross_only_model_yampa_ensemble_", version, ".png")),
+       plot = ensemble, width = 12, height = 10, dpi = 500)
+
+```
+
+
+# Conduct Transfer Learning on Yampa Data
+
+We will use XGboost's built in transfer learning capabilities to update the model with the Yampa data. We will use the same hyperparameters as the original model, but we will allow the model to learn from the new data.
+
+```{r}
+
+ggplot(yampa_testing, aes(x = TOC, color = id))+
+  geom_density()
+  labs(x = "Date", y = "TOC (mg/L)", title = "Yampa Samples Over Time", subtitle = "TOC values for Yampa samples used for transfer learning")+
+  theme_bw()
+
+#Split the Yampa data into training and testing sets
+yampa_retest <- yampa_testing %>%
+  filter(id %in% c("105075552", "105075538"))
+yampa_retrain <- yampa_testing %>%
+  filter(!id %in% c("105075552", "105075538"))
+
+yampa_retest %>%
+  mutate(group = "test")%>%
+  bind_rows(yampa_retrain %>% mutate(group = "train"))%>%
+ggplot(., aes(x = TOC, fill = group))+
+  geom_density(alpha = 0.5)+
+  labs(x = "TOC (mg/L)", y = "Density", title = "Yampa Samples Split for Transfer Learning", subtitle = "TOC values for Yampa samples used for transfer learning", fill = "Data Split")
+
+#What is the proportion of the Yampa data that is used for training vs testing?
+nrow(yampa_retrain)/nrow(yampa_testing)
+
+# Use a small held-out slice of the retrain set to monitor overfitting during update
+set.seed(123)
+retrain_idx <- sample(nrow(yampa_retrain), size = floor(0.8 * nrow(yampa_retrain)))
+dtrain_fit  <- yampa_retrain[retrain_idx, ]
+dtrain_val  <- yampa_retrain[-retrain_idx, ]
+
+dtrain_target <- xgb.DMatrix(
+  data  = as.matrix(dtrain_fit %>% select(any_of(features))),
+  label = dtrain_fit[["TOC"]]
+)
+dval_target <- xgb.DMatrix(
+  data  = as.matrix(dtrain_val %>% select(any_of(features))),
+  label = dtrain_val[["TOC"]]
+)
+
+orig_params <- list(
+  eta = 0.01, 
+  gamma = 0.8, 
+  alpha = 1, 
+  lambda = 10, 
+  subsample = 0.5, 
+  colsample_bytree = 0.5,
+  min_child_weight = 2, 
+  objective = "reg:squarederror"
+)
+
+
+updated_model <- xgb.train(
+  params    = params,
+  data      = dtrain_target,
+  nrounds   = 200,                     
+  xgb_model = full_model[[1]]$model,   
+  evals = list(train = dtrain_target, val = dval_target),
+  early_stopping_rounds = 20,
+  verbose = 1
+)
+
+seq_params <- list(
+  eta = 0.01, 
+  gamma = 0.8, 
+  max_depth = 4,
+  subsample = 0.5, 
+  colsample_bytree = 0.5,
+  min_child_weight = 2, 
+      nthread = 1
+)
+  models_yampa <- list()
+  seq_perf <- data.frame()
+ # Only vary REGULARIZATION parameters (lambda and alpha)
+  # These can be changed because they don't affect tree structure
+  warmstart_tune_grid <- expand.grid(
+    lambda = c(0.5, 1, 2, 5), # L2 regularization
+    alpha = c(0, 0.5, 1, 2)# L1 regularization
+  )
+  
+  xgb_model <- full_model[[i]]$model  # Use the first fold's model as the base for warm start
+  #run through all hyper parameters and save to fold_models with name foldi_gridj
+  for (j in 1:nrow(warmstart_tune_grid)) {
+    
+    # Combine fixed structure with varying regularization
+    params <- c(
+      list(
+        objective = "reg:squarederror",
+        eval_metric = "rmse"
+      ),
+      seq_params,  # Fixed structural params
+      list(
+        alpha = warmstart_tune_grid$alpha[j],   # Varying
+        lambda = warmstart_tune_grid$lambda[j]  # Varying
+      )
+    )  
+    
+    model_ij <- xgb.train(
+      params = params,
+      data = dtrain_target,
+      nrounds = 10000,
+      evals = list(train = dtrain_target, val = dval_target),
+      early_stopping_rounds = 2000,
+      verbose = 0,
+      xgb_model = xgb_model  # Warm start from base model
+    )
+    
+    models_yampa[[j]] <- model_ij
+      best_iter <- xgb.attr(model_ij, "best_iteration") %>% as.numeric()
+      pred_col = "TOC_guess"
+      target_col = "TOC"
+    
+     dtrain_val[[pred_col]] <- predict(
+        model_ij, dval_target,
+        iterationrange = c(1, best_iter),
+        validate_features = TRUE
+      )
+      val_rmse  <- rmse(dtrain_val[[target_col]], dtrain_val[[pred_col]])
+
+      # Predictions on training set (to measure overfitting)
+      dtrain_fit[[pred_col]] <- predict(
+        model_ij, dtrain_target,
+        iterationrange = c(1, best_iter),
+        validate_features = TRUE
+      )
+      train_rmse  <- rmse(dtrain_fit[[target_col]], dtrain_fit[[pred_col]])
+    
+    seq_perf <- rbind(seq_perf, data.frame(
+      grid_id = j,
+      lambda = warmstart_tune_grid$lambda[j],
+      alpha = warmstart_tune_grid$alpha[j],
+      best_iter = best_iter,
+      rmse_val = val_rmse,
+      rmse_train = train_rmse,
+      diff = abs(val_rmse - train_rmse)
+    ))
+    
+  }
+  
+    ggplot(seq_perf) +
+    geom_histogram(aes(x = rmse_val, fill = "Val")) +
+    geom_histogram(aes(x = rmse_train, fill = "Train")) +
+    labs(title = paste("Val & Train RMSE by Grid ID"),
+         x = "RMSE", y = "density", fill = "Group") +
+    theme_minimal()
+  
+  seq_perf <- seq_perf[order(seq_perf$diff), ]
+  
+  best_seq_model <- seq_perf$grid_id[1]
+  seq_model <- models_yampa[[best_seq_model]]
+
+```
+
+### Apply
+
+```{r}
+xgb_yampa_test <- xgb.DMatrix(
+  data = as.matrix(yampa_retest[, features]),
+  label = yampa_retest[[target_col]]
+)
+
+yampa_retest$naive_pred <- predict(xgb_model, xgb_yampa_test)
+yampa_retest$seq_pred <- predict(seq_model, xgb_yampa_test)
+rmse(yampa_retest$TOC, yampa_retest$naive_pred)
+rmse(yampa_retest$TOC, yampa_retest$seq_pred)
+
+
+ggplot(yampa_retest) +
+  geom_point(aes(x = TOC, y = naive_pred, color = "naive")) +
+  geom_point(aes(x = TOC, y = seq_pred, color = "sequential")) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+  theme_bw() +
+  scale_color_manual(values = c("sequential" = "black",
+                                "naive" = "grey")) +
+  labs(x = "measured TOC (mg/L)",
+       y = "predicted TOC (mg/L)",
+       color = "transfer method") +
+  coord_cartesian(xlim = c(3, 9),
+                  ylim = c(3, 9)) +
+  theme(legend.position = c(0.05, 0.95),      # inside plot (x, y)
+        legend.justification = c(0, 1),       # anchor top-left
+        legend.background = element_rect(
+          fill = "white",
+          color = "black"))
+```
+
