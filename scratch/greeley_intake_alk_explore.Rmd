@@ -8,6 +8,7 @@ output: html_document
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, out.width = '100%')
 source("src/setup_libraries.R")
+source("src/setup_ross_theme.R")
 source("src/collation/load_grab_sample_data.R")
 source("src/collation/load_sensor_data.R")
 library(Metrics)
@@ -378,7 +379,16 @@ trim_data <- sensor_data%>%
   filter(n_measure >= 48) #need > 1/2 of a day's data to use 
 
 sonde_alk_comp <- trim_data%>%
-  left_join(alk_data, by = c("date" = "Date", "site" = "site_code"))
+  left_join(alk_data, by = c("date" = "Date", "site" = "site_code"))%>%
+  mutate(site_name = case_when(
+    site == "pbd" ~ "Greeley Intake (PBD)",
+    site == "sfm" ~ "South Fork CLP (SFM)",
+    site == "pnf" ~ "Fort Collins Intake (PNF)",
+    site == "pbr" ~ "Poudre River Below Rustic (PBR)",
+    site == "chd" ~ "Chambers Lake Outflow (CHD)"
+  ))
+
+r2_sondesc_alk <- cor(sonde_alk_comp$sensor_sc, sonde_alk_comp$Alkalinity, use = "complete.obs", method = "pearson")^2
 
 ggplot(sonde_alk_comp, aes(x = sensor_sc, y = SC, color = site))+
   geom_point()+
@@ -389,8 +399,9 @@ ggplot(sonde_alk_comp, aes(x = sensor_sc, y = SC, color = site))+
        y = "Grab SC (µS/cm)",
        color = "Site")
 
-ggplot(sonde_alk_comp, aes(x = sensor_sc, y = Alkalinity, color = site))+
+ggplot(sonde_alk_comp, aes(x = sensor_sc, y = Alkalinity, color = site_name))+
   geom_point()+
+  geom_label(aes(x = 45, y = 45, label = paste0("R : ", round(r2_sondesc_alk,2))), size = 5, inherit.aes = F)+
   labs(title = "Sonde SC vs Grab Alkalinity across CLP",
        x = "Sonde SC (µS/cm)",
        y = "Grab Alkalinity (mg/L as CaCO3)",
@@ -404,6 +415,31 @@ ggplot(sonde_alk_comp, aes(x = sensor_sc, y = Alkalinity, color = site))+
 ```{r}
 sonde_sc_lm <- lm(Alkalinity ~ sensor_sc, data = sonde_alk_comp)
 summary(sonde_sc_lm)
+
+r_squared_value <- summary(sonde_sc_lm)$r.squared
+
+sonde_alk_comp_plot <- ggplot(sonde_alk_comp, aes(x = sensor_sc, y = Alkalinity, color = site_name))+
+  geom_point()+
+  stat_smooth(aes(x = sensor_sc, y = Alkalinity),color = "black", inherit.aes = F, se = F, method = "lm") +
+  stat_regline_equation(inherit.aes = F,
+    aes(x = sensor_sc, y = Alkalinity,label =  paste(..adj.rr.label.., sep = "~~~~"))
+  ) +
+  labs(title = "Sonde SC vs Grab Alkalinity across CLP",
+       x = "Sonde Specific Conductivity (µS/cm)",
+       y = "Grab Sample Alkalinity (mg/L as CaCO3)",
+       color = "Site")+
+  scale_color_manual(values = c("Greeley Intake (PBD)" = "#56104E", 
+                        "South Fork CLP (SFM)" = "#E70870" , 
+                        "Fort Collins Intake (PNF)" = "#002EA3", 
+                        "Poudre River Below Rustic (PBR)" = "#1E4D2B" , 
+                        "Chambers Lake Outflow (CHD)" = "#FFCA3A"))+
+  ROSS_theme+
+  theme(
+    legend.position = "inside",
+    legend.position.inside = c(0.775, 0.3), # x and y coordinates from 0 to 1
+    legend.background = element_rect(fill = "white", color = "black"), # Adds a box for readability
+    legend.box.background = element_blank()
+  )
 
 sonde_alk_preds <- sonde_alk_comp %>%
   mutate(alk_pred = predict(sonde_sc_lm, newdata = .), 
@@ -426,23 +462,34 @@ ggplot(sonde_alk_preds, aes(x = Alkalinity, y = alk_pred, color = site))+
 
 sonde_alk_preds <- sonde_alk_comp%>%
   filter(site == "pbd")%>%
-  mutate(alk_pred = predict(sonde_sc_lm, newdata = .))
+  mutate(date = as.Date(date)) %>%
+  mutate(alk_pred = predict(sonde_sc_lm, newdata = .)) %>%
+  # Pad the sequence and keep the site name filled in
+  complete(date = seq.Date(min(date, na.rm = TRUE), 
+                          max(date, na.rm = TRUE), 
+                          by = "day"),
+           fill = list(site = "pbd", site_name = "Greeley Intake (PBD)"))
 
-  ggplot(sonde_alk_preds, aes(x = date))+
-  geom_line(aes(y = alk_pred, color = "Sensor Prediction"))+
-  geom_point(data = alk_data %>% filter(site_code == "pbd" & year(Date) >= 2020), aes(x = as_date(Date), y = Alkalinity, color = "Grab Samples"))+
-    geom_line(data = alk_data %>% filter(site_code == "pbd" & year(Date) >= 2020), aes(x = as_date(Date), y = Alkalinity, color = "Grab Samples"))+
-    scale_color_manual(values = c("Sensor Prediction" = "blue", "Grab Samples" = "black"))+
-  labs(title = "Predicted Alkalinity at PBD using Sonde SC",
+ sonde_alk_preds_plot <-  ggplot(sonde_alk_preds, aes(x = date))+
+  geom_line(aes(y = alk_pred, color = "Modeled Prediction"))+
+  geom_point(data = alk_data %>% filter(site_code == "pbd" & year(Date) >= 2022), aes(x = as_date(Date), y = Alkalinity, color = "Grab Samples"))+
+    geom_path(data = alk_data %>% filter(site_code == "pbd" & year(Date) >= 2022), aes(x = as_date(Date), y = Alkalinity, color = "Grab Samples"))+
+    scale_color_manual(values = c("Modeled Prediction" = "#E70870", "Grab Samples" = "#002EA3"))+
+  labs(title = "Modeled Alkalinity at Greeley Intake using Sonde SC",
        x = "Date",
        y = "Alkalinity (mg/L as CaCO3)", 
-       color = "Legend")
+       color = "Legend")+
+    ROSS_theme
 
   metric_data <- sonde_alk_preds %>%
     filter(!is.na(Alkalinity) & year(date) >= 2020)
   
   rmse_sonde_alk = Metrics::rmse(metric_data$Alkalinity, metric_data$alk_pred)
 
+  full_plot <- sonde_alk_comp_plot + sonde_alk_preds_plot
+  
+  
+  ggsave("docs/uclp_dss/figs/sonde_sc_vs_grab_alkalinity.png", full_plot, width = 14, height = 8)
 ```
 
 This model using sonde SC alone has an RMSE of `r round(rmse_sonde_alk,2)` mg/L as CaCO3 which is better than the model above but includes significantly fewer data points/variation. 
