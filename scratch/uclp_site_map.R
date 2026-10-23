@@ -5,9 +5,9 @@ library(tmap)
 loc <- read_ext("data/raw/chem/ross_clp_chem/v2025.11.14/data/metadata//location_metadata.csv" )%>%
   mutate(site_code = tolower(site_code))%>%
   select(site_code, Lat, Long, Site_Name)%>%
-  filter(site_code %in% c("chd", "pfal", "pbr", "sfm", "pman", "pbd"))%>%
+  filter(site_code %in% c( "pfal", "pbr", "sfm", "pman", "pbd"))%>%
   st_as_sf(coords = c("Long", "Lat"), crs = 4326)%>%
-  mutate(`Data Status` = if_else(site_code %in% c("pbd", "sfm", "chd", "pfal"), "Livesteaming",
+  mutate(`Data Status` = if_else(site_code %in% c("pbd", "sfm", "pfal"), "Livesteaming",
                         if_else(site_code%in% c("pbr", "pman"), "Only FC Livestreaming", "No Livestreaming")),
          Site_Name = case_when(site_code == "cbri" ~ "Joe Wright Outflow",
                                site_code == "pbr" ~ "Poudre at Indian Meadows",
@@ -26,7 +26,7 @@ loc_bbox_buf <- loc %>%
 tmap_mode("plot")
 
 tm<-  tm_shape(loc_bbox_buf) +
-  tm_basemap("CartoDB.Positron") +
+  tm_basemap("Esri.WorldTopoMap") +
   tm_shape(loc) +
   tm_symbols(
            fill = "Data Status",
@@ -40,8 +40,8 @@ shape.scale = tm_scale_categorical(
              "Only FC Livestreaming" = 22,
              "No Livestreaming" = 1) ),
 shape.legend = tm_legend_hide()) +
-  tm_text("Site_Name", size = 0.7, ymod = 1.2) +
-  tm_layout(title = "UCLP WQ Monitoring Sites",
+  tm_text("Site_Name", size = 0.7, ymod = -1.2,fontface = "bold") +
+  tm_layout(title = "PDSS WQ Monitoring Sites",
             title.position = c("center", "top"),
             legend.position = c("right", "bottom"),
             legend.title.size = 1,
@@ -51,6 +51,6 @@ shape.legend = tm_legend_hide()) +
 
 tmap_save(
   tm,
-  filename = here::here("docs", "uclp_dss","figs","2026_ross_sites_map.png"),
+  filename = here::here("docs", "uclp_dss","figs","2027_ross_sites_map.png"),
   width = 8,height = 6, dpi = 300
 )
