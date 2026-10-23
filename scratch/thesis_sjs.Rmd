@@ -4,29 +4,53 @@ author: "Sam Struthers-CSU"
 date: "`r Sys.Date()`"
 output: html_document
 ---
+
+This doc has the analysis + figure code for Chapter 2. Figures get saved to `docs/uclp_dss/figs/paper_figs`. Rough outline:
+
+1. **Libraries** - packages, axis label expressions, site codes + color palettes
+2. **Chl-a plot, Site Map + PRISM precip** - study area figures
+3. **TOC Plots Post Fire** - intake TOC + alkalinity patterns, and sample counts
+4. **Time Series Plots** - sensor data, matchup dataset + the real time xgboost TOC model (performance, SHAP, example sites)
+5. **TOC Forecast** - GAMs for intake TOC (day of year, flow, snowpack/melt), cross validation + saved models
+6. **Apply to 2023-2025** - skill of the HEFS flow forecast + the TOC forecast
+7. **Forecast on 2026 data** - same evaluation for spring 2026
+
+Most chunks use objects made in earlier chunks, so run them in order.
+NOTE: All code was reviewed/edited by Sam Struthers, CSU. Thesis was published on ProQuest at: https://www.proquest.com/openview/9365d315a9d2c1354fb98d7afdd38772/1?pq-origsite=gscholar&cbl=18750&diss=y
+
+Comments were added via Claude (Sonnet 5.5) to help explain the code and the analysis.
+
 # Libraries
 
 ```{r setup, include=FALSE}
+### ----- Setup + Libraries ----- ###
+
+# show code in the knit, then source the project helper scripts (libraries, ROSS theme, read_ext)
 knitr::opts_chunk$set(echo = TRUE)
 source("src/setup_libraries.R")
 source("src/setup_ross_theme.R")
 source("src/collation/read_ext.R")
+# plotting + spatial
 library(ggplot2)
 library(ggspatial)
 library(sf)
 #library(raster)
 library(tigris) 
 library(ggnewscale)
+# data wrangling + web/api helpers
 library(tidyverse)
 library(httr)
 library(jsonlite)
+# interactive maps + NHD stream data
 library(leafem)
 library(mapview)
 library(nhdplusTools)
+# file paths, parquet + clipboard
 library(here)
 library(tidyverse)
 library(arrow)
 library(clipr)
+# SNOTEL data, GAMs, error metrics, glue + SHAP plots for the xgboost models
 library(snotelr)
 library(mgcv)
 library(Metrics)
@@ -34,6 +58,10 @@ library(glue)
 library(SHAPforxgboost)
 
 
+### ----- Axis Label Expressions ----- ###
+
+# plotmath labels with units, use like labs(x = chem_expressions$TOC)
+# the crps_* ones are for the forecast skill figures
 chem_expressions <- list(
   "Turbidity" = expression(Turbidity ~ (NTU)),
   "TSS"       = expression(TSS ~ (mg ~ L^{-1})),
@@ -62,12 +90,17 @@ chem_expressions <- list(
   "crps_cfs"     = expression(CRPS ~ (cfs))
 )
 
+### ----- Site Code Sets ----- ###
+
+# primary_study_res = main study reservoirs, all_reservoirs adds COMR + HORR,
+# all_res_system also has the other sites in each reservoir system
  primary_study_res <-c("CBRR", "JOER", "PTRR",  "BRNR", "LNGR")
  all_reservoirs <- c("COMR", "HORR", "CBRR", "JOER", "PTRR", "BRNR", "LNGR")
  all_res_system <- c("COMI", "COMR", "COMO", "HORI","HORR" , "HORO","CBRR", "CHD", "JOEI", "JOER", "CBRI", "PTRR", "PTRO", "BMD", "BRNR", "LNGO", "LNGR")
 
 ### ----- Color Sets ----- ###
 
+# colorblind friendly palette
 cbbPalette <- c( "#999999","#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#D55E00", "#CC79A7")
 
 #Color for reservoirs, matches burn severity by site code
@@ -77,6 +110,7 @@ colorsBS_site_code <- c("BRNR" = "#d71a1d", "PTRR" ="#F3722C", "COMR" = "#F8961E
 season_clp_color_vals <- c("Winter" = "#03045e",  "Rising Limb" = '#047E82',  "Peak Flow" = '#59B851', "Falling Limb"='#FA850E', "Fall Baseflow" = "#772f1a")
 
 
+# ROSS palettes (light, dark + accent versions)
 ROSS_lt_pal <- c("#002EA3", "#E70870", "#256BF5",
                  "#745CFB", "#1E4D2B", "#56104E")
 
@@ -91,13 +125,18 @@ ROSS_acc_pal <- c("#56104E", "#745CFB", "#FFCA3A", "#1E4D2B")
 
 # Chl-a Proportion Plot
 
+Histogram of Chl-a in the grab samples (2023 on) at the sites used in the study. The x axis is on a pseudo-log scale since the values are right skewed.
+
 ```{r}
+# helper to read in the grab sample data
 source("src/collation/load_grab_sample_data.R")
+# study sites only (2023 on, no riverbluffs), keep site + Chl-a
 chla_grabs <- load_grab_sample_data() %>%
   filter(site_code != "riverbluffs")%>%
   filter(site_code %in% c("joei", "cbri", "penn", "lbea", "chd", "pfal", "pbr", "sfm", "pman", "pbd",
                           "legacy", "lincoln", "timberline", "prospect", "boxelder", "archery") & year(DT_sample) >= 2023)%>%
   select(site_code, ChlA)
+# histogram on a pseudo-log x axis
 ggplot(chla_grabs, aes(x = ChlA)) +
   geom_histogram(fill = "#E70870", color = "white", bins = 30) +
   labs(x = chem_expressions$ChlA, y = "Frequency")+
@@ -115,10 +154,13 @@ ggsave("docs/uclp_dss/figs/paper_figs/chla_histogram.png", width = 6, height = 4
 
 # Site Map
 
+Three panel site map: (a) upper network, (b) lower network and (c) an inset showing where the watershed is in Colorado. Sites are colored by network, and the upper map also has the Cameron Peak Fire boundary + BAER burn severity.
+
 ```{r maps}
 
 
 # ── 0. Shared color/shape scales ─────────────────────────────────────────────
+# colors + shapes for the site networks, legend order and BAER burn severity colors
 network_colors <- c(
   "Upper Mainstem"  = "#002EA3",
   "Lower Mainstem"  = "#1E4D2B",
@@ -141,6 +183,7 @@ baer_colors <- c(
 )
 
 # ── 1. Data prep ──────────────────────────────────────────────────────────────
+# site locations - read metadata, keep the sites used in the paper, make it sf, then assign a network + rename a couple sites
 loc <- read_ext("data/raw/chem/ross_clp_chem/v2025.11.14/data/metadata/location_metadata.csv") %>%
   mutate(site_code = tolower(site_code)) %>%
   dplyr::select(site_code, Lat, Long, Site_Name) %>%
@@ -165,6 +208,7 @@ loc <- read_ext("data/raw/chem/ross_clp_chem/v2025.11.14/data/metadata/location_
     )
   )
 
+# city intakes aren't in the location metadata so coordinates are entered by hand
 intakes <- tibble(
   site_code = c("FC Intake", "Greeley Intake"),
   Site_Name = c("Fort Collins Intake", "Greeley Intake"),
@@ -174,6 +218,7 @@ intakes <- tibble(
 ) %>%
   st_as_sf(coords = c("long", "lat"), crs = 4326)
 
+# watershed boundary (HUC8) + NHD streams (smallest streams dropped, thicker lines for the mainstem + forks)
 huc8 <- get_huc(id = "10190007", type = "huc08") #%>% st_transform(3857)
 
 flowlines <- get_nhdplus(AOI = huc8, realization = "flowline", t_srs = 4326) %>%
@@ -186,23 +231,28 @@ flowlines <- get_nhdplus(AOI = huc8, realization = "flowline", t_srs = 4326) %>%
     TRUE                                                                               ~ 0.8
   )) %>%
   st_transform(3857)
+# switch everything to web mercator (3857) to match the basemap tiles
 huc8 <- huc8  %>% st_transform(3857)
+# study waterbodies + Cameron Peak Fire boundary
 all_waterbodies <- st_read(here("data/raw/spatial/res_study/study_waterbodies.shp")) %>%
   st_transform(3857)
 
 cpf_boundary <- st_read("data/raw/spatial/res_study/cpf_boundary.shp") %>%
   st_transform(3857)
+# BAER soil burn severity raster -> web mercator -> dataframe for geom_raster
 sbs <- raster("data/raw/spatial/res_study/cpf_sbs_BAER.tif")
 
 sbs_wm <- raster::projectRaster(sbs, crs = CRS("+init=epsg:3857"))
 sbs_df <- as.data.frame(rasterToPoints(sbs_wm))
 colnames(sbs_df) <- c("x", "y", "severity")
+# drop no data cells + label the severity classes
 sbs_df <- sbs_df %>%
   filter(!is.na(severity), severity > 0, severity != 6) %>%
   mutate(severity = factor(round(severity),
                            levels = c(1, 2, 3, 4, 5),
                            labels = c("Very Low", "Low", "Moderate", "High", "Unburned")))
 
+# upper map sites (upper mainstem, tributaries + intakes) and a 6.5 km buffered bbox for the map extent
 upper_loc <- loc %>%
   filter(Network == "Upper Mainstem" |
            site_code %in% c("penn", "lbea", "joei", "cbri", "sfm", "chd")) %>%
@@ -216,6 +266,7 @@ up_loc_bbox_buf <- upper_loc %>%
   st_buffer(dist = 6500) %>%
   st_transform(3857)
 
+# lower map sites (lower mainstem) and a 5 km buffered bbox
 lower_trib_loc <- loc %>%
   filter(Network == "Lower Mainstem")%>%
   st_transform(3857)
@@ -227,14 +278,17 @@ low_loc_bbox_buf <- lower_trib_loc %>%
   st_buffer(dist = 5000) %>%
   st_transform(3857)
 
+# Colorado outline for the inset
 colorado <- states(cb = TRUE) %>%
   filter(NAME == "Colorado") %>%
   st_transform(3857)
 
+# bboxes as sf objects so they can be drawn on the inset
 upper_bbox_wm <- up_loc_bbox_buf  %>% st_as_sf()
 lower_bbox_wm <- low_loc_bbox_buf %>% st_as_sf()
 
 # ── 2. Shared legend theme ────────────────────────────────────────────────────
+# legend styling for the upper map (other panels turn the legend off)
 legend_theme <- theme(
   legend.position    = "bottom",
   legend.background  = element_rect(fill = "white", color = "grey70", linewidth = 0.4),
@@ -247,6 +301,7 @@ legend_theme <- theme(
 )
 
 # ── 3. map_upper ──────────────────────────────────────────────────────────────
+# basemap -> fire boundary + burn severity -> streams + waterbodies -> sites, coord_sf zooms to the bbox
 map_upper <- ggplot() +
   annotation_map_tile(type = "cartolight", zoom = 10, progress = "none") +
   geom_sf(data = cpf_boundary, fill = NA, color = "red") +
@@ -257,6 +312,7 @@ map_upper <- ggplot() +
     na.value    = NA,
     na.translate = FALSE
   ) +
+  # new fill scale so site colors don't clash with burn severity
   new_scale_fill() +
   geom_sf(data = flowlines, aes(linewidth = line_wd), color = "#5a9fff", alpha = 0.95) +
   scale_linewidth_continuous(range = c(0.4, 2)) +
@@ -285,6 +341,7 @@ map_upper <- ggplot() +
   theme(plot.title = element_text(hjust = 0.5, size = 14, face = "bold"))
 
 # ── 4. map_lower ──────────────────────────────────────────────────────────────
+# same idea as the upper map without burn severity or a legend
 map_lower <- ggplot() +
   annotation_map_tile(type = "cartolight", zoom = 12, progress = "none") +
   geom_sf(data = flowlines, aes(linewidth = line_wd), color = "#5a9fff", alpha = 0.95) +
@@ -311,6 +368,7 @@ map_lower <- ggplot() +
   theme( legend.position = "none", plot.title = element_text(hjust = 0.5, size = 14, face = "bold"))
 
 # ── 5. map_inset ──────────────────────────────────────────────────────────────
+# Colorado with the watershed + boxes for the upper (blue) and lower (green) map extents
 map_inset <- ggplot() +
   annotation_map_tile(type = "cartolight", zoom = 7, progress = "none") +
   geom_sf(data = colorado, fill = NA, color = "grey40", linewidth = 0.4) +
@@ -345,11 +403,13 @@ map_inset <- ggplot() +
   )
 
 # ── 6. Combine ────────────────────────────────────────────────────────────────
+# patchwork layout: upper map on the left 2/3, lower map + inset stacked on the right
 layout <- "
 AAB
 AAC
 "
 
+# put the panels together + tag a-c
 map_upper + map_lower + map_inset +
   plot_layout(design = layout) +
   plot_annotation(
@@ -361,10 +421,14 @@ ggsave("docs/uclp_dss/figs/paper_figs/map_full.png", width = 13, height = 8, dpi
 ```
 
 ## Read in PRISM normals
+
+30-year (1991-2020) average annual precipitation from PRISM, cropped to a buffer around Colorado with the watershed outlined. Uses `colorado` and `huc8` from the map chunk above.
+
 ```{r}
+# PRISM 30 year precip normals
 r_normal <- terra::rast("data/raw/external_datasets/prism/precip/prism_ppt_us_25m_2020_avg_30y/prism_ppt_us_25m_2020_avg_30y.tif")
 
-# Build a 5000m buffered bounding box around the AOI
+# Build a 50000m (50 km) buffered bounding box around the AOI
 aoi_bbox <- colorado %>%
   st_union() %>%
   st_transform(5070) %>%          # project to Conus Albers (meters) for accurate buffering
@@ -376,6 +440,7 @@ aoi_bbox <- colorado %>%
 # Crop raster to buffered extent (faster rendering)
 r_normal_aoi <- terra::crop(r_normal, terra::vect(aoi_bbox))
 
+# precip map with the HUC8 outline
 ggplot() +
   geom_raster(
     data = as.data.frame(r_normal_aoi, xy = TRUE),
@@ -405,7 +470,10 @@ ggplot() +
 ## TOC Plots Post Fire  
 ### Load Data
 
+Load the Fort Collins intake TOC record (snowmelt window only, doy 100-200, 2012 dropped), label the fire years and pull canyon mouth flow from DWR so each day can be given a flow phase. Also reads in the TOC/sensor matchup dataset.
+
 ```{r}
+# intake TOC - snowmelt window only (doy 100-200), drop 2012, label years relative to the Cameron Peak (2020) + High Park (2012) fires
 fc_intake <- read_csv(here("data/collated/FC_intake/fc_intake_TOC_record_2010-2025.csv"))%>%
   filter(!is.na(mean_TOC) & doy >= 100 & doy <= 200)%>%
   filter(year != 2012)%>%
@@ -420,13 +488,16 @@ fc_intake <- read_csv(here("data/collated/FC_intake/fc_intake_TOC_record_2010-20
                                year %in% c("2012", "2013", "2014") ~ "High Park Fire",
                                TRUE ~ "No Fire"),
          year = factor(year))%>%
+  # add an NA row for Jan 1 of each year, then make a fake_date in 2026 so all years overlay on one date axis
   bind_rows(tibble(date = seq.Date(from = as.Date("2010-01-01"), to = as.Date("2025-01-01"), by = "year"), mean_TOC = NA))%>%
   mutate(fake_date = as.Date(paste0("2026-", format(date, "%m-%d"))))
   
+# DWR api key from the creds folder
 api_creds <- yaml::read_yaml(file = "creds/CDWRCreds.yml")$api_key
 
-# pull dwr claftcco data from 1980-2021
+# pull dwr claftcco (canyon mouth) daily flow 2010-2025
 q_data <- get_sw_ts(abbrev = "CLAFTCCO", timescale = "day", start_date = "2010-01-01", end_date = "2025-09-30", api_key = api_creds) %>%
+  # water year, then per year find the peak date (set by hand for 2013) + 99th percentile flow and use them to label the flow phase
   mutate(water_year = if_else(month(datetime) >= 10, year(datetime) + 1, year(datetime))) %>%
   group_by(water_year) %>%
   mutate(
@@ -459,6 +530,7 @@ q_data <- get_sw_ts(abbrev = "CLAFTCCO", timescale = "day", start_date = "2010-0
 
   
   
+  # TOC/sensor matchup dataset - drop the creek sites + flag sites as upper or lower network
   matchup_dataset <- read_parquet(file = "data/derived/matchup_datasets/parsed_toc_sensor_20260224.parquet")%>%
     filter(!is.na(TOC) & site %nin% c("springcreek", "boxcreek"))%>%
     mutate(watershed = if_else(site %in% c("archery", "riverbluffs", "riverbend", "udall", "salyer", "cottonwood"), "Lower Network", "Upper Network"))
@@ -466,7 +538,10 @@ q_data <- get_sw_ts(abbrev = "CLAFTCCO", timescale = "day", start_date = "2010-0
 
 ### Plot 1
 
+Panel a: intake TOC by day of year, one line per year with a dashed loess smoother across all years.
+
 ```{r}
+# TOC + flow ranges
 prim_range <- range(fc_intake$mean_TOC, na.rm = TRUE)
 sec_range <- range(q_data$value, na.rm = TRUE)
   
@@ -482,6 +557,7 @@ shared_theme <- theme_bw(base_size = 14) +
     strip.text        = element_text(size = 11, face = "bold")
   )
 
+# flow phase colors (same as season_clp_color_vals, with Winter called Spring Baseflow)
 flow_colors <- c(
   "Rising Limb"    = '#047E82',
   "Peak Flow"      = '#59B851',
@@ -514,7 +590,10 @@ TOC_DOY <- ggplot(
 
 ### Plot 2: Alk
 
+Panel b: same thing for alkalinity.
+
 ```{r}
+# intake alkalinity - same snowmelt window + fake_date setup as the TOC data
 fc_intake_alk <- read_csv(here("data/collated/FC_intake/fc_intake_alk_record_2010-2025.csv"))%>%
   filter(doy >= 100 & doy <= 200)%>%
   bind_rows(tibble(date = seq.Date(from = as.Date("2010-01-01"), to = as.Date("2025-01-01"), by = "year"), mean_TOC = NA))%>%
@@ -522,6 +601,7 @@ fc_intake_alk <- read_csv(here("data/collated/FC_intake/fc_intake_alk_record_201
   mutate(fake_date = as.Date(paste0("2026-", format(date, "%m-%d"))), 
          year = as.factor(year))
 
+# alkalinity by day of year (same as TOC_DOY, x axis labeled by month)
 ALK_DOY <-   ggplot(
     fc_intake_alk %>% filter(!is.na(year)),
     aes(x = fake_date, y = mean_alk, color = year, group = year)
@@ -548,8 +628,11 @@ ALK_DOY <-   ggplot(
 
 ### Plot 3 TOC vs Flow
 
+Panel c: intake TOC vs canyon mouth flow colored by flow phase, then all three panels get combined into the intake figure.
+
 ```{r}
 # --- Plot 2: TOC vs Flow, colored by flow phase ---
+# join flow + flow phase to the intake TOC by date, drop rows missing a year or flow phase
 Q_TOC <- fc_intake %>%
   left_join(
     q_data %>% dplyr::select(datetime, value, flow_phase),
@@ -568,6 +651,7 @@ Q_TOC <- fc_intake %>%
   shared_theme
 
 
+# fDOM vs TOC panel (commented out, not in the figure right now)
 # FDOM_TOC <-  matchup_dataset %>%
 #   ggplot(aes(x = FDOMc, y = TOC)) +
 #   geom_point(color = "#E70870", size = 1.8, alpha = 0.7) +
@@ -601,6 +685,7 @@ Q_TOC <- fc_intake %>%
 #   shared_theme
 
 # --- Combine ---
+# 3 panel intake figure: TOC by doy, alkalinity by doy, TOC vs flow
 intake_TOC <-  TOC_DOY +ALK_DOY + Q_TOC +# FDOM_TOC +
   plot_layout(widths = c(1,1,  1), guides = "collect") +
   plot_annotation(tag_levels = "a", 
@@ -614,13 +699,17 @@ intake_TOC <-  TOC_DOY +ALK_DOY + Q_TOC +# FDOM_TOC +
 
 ggsave("docs/uclp_dss/figs/paper_figs/intake_TOC_plots.png", intake_TOC, width = 12, height = 6, dpi = 300)
 
+# fDOM vs TOC figure (needs FDOM_TOC from the commented out block above)
 ggsave("docs/uclp_dss/figs/paper_figs/fDOM_TOC_plots.png", FDOM_TOC, width = 12, height = 6, dpi = 300)
 
 ```
 
 ## TOC + Alk only 
 
+Two panel version (TOC over alkalinity), plus a quick scatter of TOC vs alkalinity colored by day of year (dashed lines at 2, 4 and 8 mg/L TOC).
+
 ```{r}
+# stack the TOC + alkalinity panels
 intake_TOC <-  TOC_DOY /ALK_DOY  +# FDOM_TOC +
   plot_layout(widths = c(1,  1), guides = "collect") +
   plot_annotation(tag_levels = "a", 
@@ -634,6 +723,7 @@ intake_TOC <-  TOC_DOY /ALK_DOY  +# FDOM_TOC +
 intake_TOC
 
 
+# TOC vs alkalinity (joined by year + doy)
 fc_intake%>%
   left_join(fc_intake_alk%>%select(year, doy, mean_alk), by = c("year", "doy"))%>%
   ggplot(aes(x = mean_TOC, mean_alk, color = doy))+
@@ -643,16 +733,21 @@ fc_intake%>%
   geom_vline(xintercept = 8, linetype = "dashed")
   
 
+# save the stacked TOC + alkalinity figure
 ggsave("docs/uclp_dss/figs/paper_figs/intake_TOC_alk_plots.png", intake_TOC, width = 8, height = 10, dpi = 300)
 ```
 
 
 ## Sample Counts
 
+Number of TOC grab samples per site per month (only ones with a matched sensor reading), binned into weekly, bi-weekly or monthly sampling.
+
 ```{r}
 
+# TOC/sensor matchup dataset
 matchup <- read_parquet(file = "data/derived/matchup_datasets/parsed_toc_sensor_20260224.parquet")
 
+# count samples by site/month/year, bin into sampling frequency (3+ = weekly, 2 = bi-weekly, 1 = monthly)
 matchup %>% 
   filter(!is.na(TOC) & !is.na(sensor_datetime)) %>%
   mutate(
@@ -690,12 +785,18 @@ matchup %>%
 
 ```
 
+### Grab Samples with TOC and NO3
+
+How many of the ROSS grab samples (2023-2025, matchup sites) have TOC, NO3, both or neither.
+
 ```{r}
 
 
+# grab sample data
 source(file = "src/collation/load_grab_sample_data.R")
 samples <- load_grab_sample_data()
 
+# ROSS samples at the matchup sites, 2023-2025 - counts of TOC only, NO3 only, both + neither
 # How many samples in 2024 and 2025 have TOC but not NO3
 samples %>%
   filter(year(DT_sample) %in% c(2023, 2024, 2025) & collector == "ROSS") %>%
@@ -717,10 +818,14 @@ samples %>%
 
 ## Load Sensor Data
 
+Load the sensor data (Aug 2023 - Dec 2025), put it on an hourly timestep, handle the _virridy sensor windows at Archery, Riverbend + Cottonwood, widen to one column per parameter, calculate the fDOM correction + extra features and add daily canyon mouth flow.
+
 ```{r}
 
+# helpers to load the sensor data + apply the fDOM temp/turbidity corrections
 source("src/collation/load_sensor_data.R")
 source("src/sensor_qaqc//apply_fdom_corrections.R")
+# sensor data Aug 2023 - Dec 2025 on an hourly timestep (one value per site/hour/parameter), minus the parameters + sites we aren't using
 sensor_prepped <- load_sensor_data() %>% 
   filter(DT_round >= ymd("2023-08-01") & DT_round <= ymd("2025-12-31")) %>%
   mutate(DT_hourly_round = floor_date(DT_round, "hour")) %>%
@@ -730,6 +835,7 @@ sensor_prepped <- load_sensor_data() %>%
     site %nin% c("pbr_fc", "pman_fc", "springcreek", "boxcreek")
   ) %>%
   mutate(
+    # flag the windows where the _virridy sensors are used for Archery (Sep 2023 - Dec 2024) + Riverbend/Cottonwood (Sep 2023 - May 2024), drop the _virridy suffix inside those windows
     is_archery_window = str_detect(site, "archery_virridy") & 
       between(DT_hourly_round, ymd_hms("2023-09-01 00:00:00", tz = "MST"), ymd_hms("2024-12-31 23:59:59", tz = "MST")),
     
@@ -738,6 +844,7 @@ sensor_prepped <- load_sensor_data() %>%
     site = if_else(is_archery_window | is_river_cotton_window, str_remove(site, "_virridy"), site)
   ) %>% 
     filter(
+    # inside those windows only keep the parameters used from the _virridy sensors, then drop any leftover _virridy sites
     !(is_archery_window & !parameter %in% c("Turbidity", "FDOM Fluorescence", "Chl-a Fluorescence")),
     !(is_river_cotton_window & !parameter %in% c("FDOM Fluorescence", "Chl-a Fluorescence")),
     !(str_detect(site, "^archery$") & 
@@ -746,11 +853,13 @@ sensor_prepped <- load_sensor_data() %>%
         !is_archery_window), 
     site %nin% c("archery_virridy", "riverbend_virridy", "cottonwood_virridy")
   ) %>%
+  # one column per parameter (hourly medians)
   pivot_wider(
     id_cols = c("site", "DT_hourly_round"), 
     names_from = "parameter", 
     values_from = "hourly_median"
   )%>%
+  # bound turbidity to 0.1 - 1000 NTU
   mutate(Turbidity = case_when(Turbidity < 0.1 ~ 0.1, #replace 0 turbidity with 0.1 to be able to do turbidity corrections and log transformations
                                Turbidity > 1000 ~ 1000,
                                TRUE ~ Turbidity))%>% 
@@ -763,6 +872,7 @@ sensor_prepped <- load_sensor_data() %>%
                          fdom_temp_col = "FDOMc",
                          fdom_turb_col = "FDOM_turb_corr",
                          fdom_final_col = "FDOM_final_corr")%>%
+      # extra features: seasonal term, fDOM x turbidity, fDOM / turbidity + fDOM x specific conductivity
       mutate(sin_doy = sin(2*pi*yday(DT_hourly_round)/365.25), 
              fdom_x_turb = FDOMc * Turbidity, 
              fdom_turb = FDOMc/Turbidity, 
@@ -783,6 +893,7 @@ canyon_mouth_flow_daily <- get_telemetry_ts(abbrev = "CLAFTCCO",
   ungroup()
 
 
+# final sensor dataset - add daily canyon mouth flow by date, rename timestamp back to DT_round
 sensor_final <- sensor_prepped%>%
   mutate(date = as_date(DT_hourly_round))%>%
   left_join(canyon_mouth_flow_daily, by = "date")%>%
@@ -798,7 +909,10 @@ sensor_final <- sensor_prepped%>%
 ## Load Matchup Dataset
 Normalized and scaled using training data stats, so we can apply the model right away
 
+`full_dataset` is the modeling set (features + TOC + fold ids + train/test group). The other bits in this chunk are just quick counts of low + high TOC samples.
+
 ```{r}
+# modeling set - just the model features, TOC, fold id + train/test group
 full_dataset <- read_parquet( here("data", "derived", "matchup_datasets",
        "finalized_modeling_set_20260518.parquet"))%>%
   select(fold_id, TOC,group,
@@ -806,6 +920,7 @@ full_dataset <- read_parquet( here("data", "derived", "matchup_datasets",
          fdom_x_turb, fdom_x_sc, canyon_mouth_daily_flow_cfs)
 
 # count below 2 
+# (also counts > 6 mg/L) per site, then each site's share of the < 2 samples
 read_parquet( here("data", "derived", "matchup_datasets",
        "finalized_modeling_set_20260518.parquet"))%>%
   group_by(id)%>%
@@ -816,6 +931,7 @@ read_parquet( here("data", "derived", "matchup_datasets",
   ungroup()%>%
   mutate(prop_below_2 = count_below_2/sum(count_below_2))
 
+# overall totals - matched samples, samples without a sensor match (out of 610) + number < 2 and > 6 mg/L
 read_parquet( here("data", "derived", "matchup_datasets",
        "finalized_modeling_set_20260518.parquet"))%>%
   #filter(!is.na(sensor_datetime))%>%
@@ -829,18 +945,24 @@ read_parquet( here("data", "derived", "matchup_datasets",
 ```
 
 ### Make a plot of sensor data when the samples were taken for Poudre Falls
+
+Time series of each feature at Poudre Falls (Mar - Jun 2025) with dashed lines where the grab samples were taken, then each feature vs TOC for all samples with the Poudre Falls ones highlighted.
+
 ```{r}
+# matched pfal samples (Mar - Jul 2025)
 samples_pfal <- read_parquet( here("data", "derived", "matchup_datasets",
        "finalized_modeling_set_20260518.parquet"))%>%
    filter(id == "pfal")%>%
   filter(!is.na(sensor_datetime) & sensor_datetime >= ymd("2025-03-01") & sensor_datetime <= ymd("2025-07-01"))
 
+# facet labels with units
 labels <- c("FDOMc" = "FDOM (corrected)", 
            "Turbidity" = "Turbidity (NTU)", 
            "Temperature" = "Temperature (°C)", 
            "Specific Conductivity" = "Specific Conductivity (µS/cm)", 
            "canyon_mouth_daily_flow_cfs" = "Canyon Mouth Flow (cfs)")
 
+# pfal sensor data (2025, through Jul 1) in long format, sample times as dashed pink lines
 sensor_final %>%
   filter(site == "pfal" & year(DT_round)== 2025 & DT_round <= "2025-07-01")%>%
   pivot_longer(cols = c("FDOMc", "Turbidity", "Temperature", "Specific Conductivity", "canyon_mouth_daily_flow_cfs"), names_to = "parameter", values_to = "value")%>%
@@ -858,6 +980,7 @@ ggsave("docs/uclp_dss/figs/paper_figs/pfal_sensor_timeseries.png", width = 8, he
 
 #create a plot of the relationships between the features and TOC for the pfal samples
 
+# new labels with the interaction features (fDOM in RFU this time)
 labels <- c("FDOMc" = "FDOM (RFU)", 
            "Turbidity" = "Turbidity (NTU)", 
            "Temperature" = "Temperature (°C)", 
@@ -901,8 +1024,11 @@ ggsave("docs/uclp_dss/figs/paper_figs/feature_relationships.png", width = 6, hei
 
 ## Load Real Time Model
 
+Reload the 3 fold xgboost models (version 20260518) from the in_dev folder.
+
 ```{r}
 
+# where the models live + which version
 path <- here("data", "derived", "models","TOC_realtime", "in_dev")
 version = "20260518"
 
@@ -920,11 +1046,14 @@ rt_model <- 1:3 %>%
 
 ## Apply model to Matchup set
 
+Apply the 3 fold models to the modeling set. The ensemble prediction is the mean of the 3 folds.
+
 ```{r}
 
 # Extract features layout from the first fold
 features <- xgb.importance(model = rt_model[[1]]$model) %>% pull(Feature)
 
+# predictions from each fold model (up to its best iteration), NA if any feature is NA
 predictions_df <- map_dfc(1:3, function(i){
   best_iter <- as.numeric(xgb.attr(rt_model[[i]]$model, "best_iteration"))
   
@@ -964,6 +1093,9 @@ samples_w_preds <- full_dataset %>%
 ```
 
 ## Shapley values
+
+SHAP values for each fold model on the data it was trained on (top panel) and on the held out test set (bottom panel).
+
 ```{r}
 
   
@@ -996,6 +1128,7 @@ samples_w_preds <- full_dataset %>%
     arrange(desc(mean_abs_shap)) %>%
     pull(variable)
   
+# training SHAP summary plot
  train_shap_plot <-  shap_long_all %>%
     mutate(variable = factor(variable, levels = feature_order)) %>%
     shap.plot.summary(.) +
@@ -1009,11 +1142,12 @@ samples_w_preds <- full_dataset %>%
     theme(legend.position = "bottom")
   
   
+    # same thing for the test set (rows without a fold id)
     test_shap_long_all <- map(1:3, ~ {
     fold_model <- rt_model[[.x]]$model
     features <- xgb.importance(model = fold_model)$Feature
     
-    # Each fold trains on all data except its own fold
+    # test set = rows without a fold id (never used in training)
     test_data <- full_dataset %>% 
       filter(is.na(fold_id))
     
@@ -1037,6 +1171,7 @@ samples_w_preds <- full_dataset %>%
     arrange(desc(mean_abs_shap)) %>%
     pull(variable)
 
+  # test SHAP summary plot
   test_shap_plot <- test_shap_long_all %>%
     mutate(variable = factor(variable, levels = test_feature_order)) %>%
     shap.plot.summary(.) +
@@ -1050,6 +1185,7 @@ samples_w_preds <- full_dataset %>%
     theme(legend.position = "bottom")
 
 
+   # train over test, tag a/b + save
    train_shap_plot + test_shap_plot +
     plot_layout(ncol = 1, guides = "collect")+
      plot_annotation(tag_levels = "a")&
@@ -1069,8 +1205,10 @@ Make a single plot for each fold where train is fold_id != fold, val is fold_id 
 
 ```{r}
 
+# one axis range for all the obs vs pred plots
 range_obs <- range(samples_w_preds$TOC, na.rm = TRUE)
 
+# one plot per fold: train = the other folds, validation = this fold, test = held out test set
 fold_plots <- map(1:3, function(fold_num){
   col_name <- glue("toc_guess_fold{fold_num}")
   
@@ -1084,6 +1222,7 @@ fold_plots <- map(1:3, function(fold_num){
       dataset = factor(dataset, levels = c("Train", "Validation", "Test"))
     )
   
+  # RMSE for each set (goes in the label)
   train_rmse = rmse(preds %>% filter(dataset == "Train") %>% pull(TOC), 
                     preds %>% filter(dataset == "Train") %>% pull(!!sym(col_name)))
   val_rmse = rmse(preds %>% filter(dataset == "Validation") %>%pull(TOC), 
@@ -1107,6 +1246,7 @@ fold_plots <- map(1:3, function(fold_num){
                ", Test: ", round(test_r2, 2)))
   
   preds %>%
+    # obs vs pred with the 1:1 line + metrics label
     ggplot(aes(x = TOC, y = !!sym(col_name), color = dataset, shape = dataset)) +
     geom_point(size = 4, alpha = 0.6) +
     geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "black") +
@@ -1152,6 +1292,8 @@ ggsave("docs/uclp_dss/figs/paper_figs/toc_model_tvt_plots.png", width = 12, heig
 
 ### Ensemble Plot with Range of Fold Predictions on Test Set
 
+Obs vs pred for the ensemble (mean of the 3 folds). Test points also get a line showing the min - max of the fold predictions.
+
 ```{r}
 # Now make a plot of the ensemble predictions across the whole train_val set (not separated by fold) and the test set, since the ensemble is what we will be applying to the sensor data and we want to show its performance on the test set
 ensemble_plot <- samples_w_preds %>%
@@ -1165,6 +1307,7 @@ ensemble_plot <- samples_w_preds %>%
     max_pred  = pmax(toc_guess_fold1, toc_guess_fold2, toc_guess_fold3, na.rm = TRUE)
   ) 
 
+# ensemble RMSE for train/val + test, and the label text (with n)
 train_ensemble_rmse = rmse(ensemble_plot %>% filter(dataset == "Train/Validation") %>% pull(TOC), 
                            ensemble_plot %>% filter(dataset == "Train/Validation") %>% pull(toc_guess_ensemble))
 test_ensemble_rmse = rmse(ensemble_plot %>% filter(dataset == "Test") %>% pull(TOC), 
@@ -1172,6 +1315,7 @@ test_ensemble_rmse = rmse(ensemble_plot %>% filter(dataset == "Test") %>% pull(T
 ensemble_label_text <- paste0("Train/Val RMSE: ", round(train_ensemble_rmse, 2), " mg/L (n = ", nrow(ensemble_plot %>% filter(dataset == "Train/Validation")), ")\n",
                               "Test RMSE: ", round(test_ensemble_rmse, 2), " mg/L (n = ", nrow(ensemble_plot %>% filter(dataset == "Test")), ")")
 
+# ensemble obs vs pred (range lines on test points only)
 ensemble_final_plot <- ensemble_plot %>%
   ggplot(aes(x = TOC, y = toc_guess_ensemble, color = dataset, shape = dataset)) +
   geom_point(size = 5, alpha = 0.6) +
@@ -1210,6 +1354,7 @@ ensemble_final_plot <- ensemble_plot %>%
 ggsave("docs/uclp_dss/figs/paper_figs/toc_model_ensemble_test_plot.png", width = 10, height = 8, dpi = 300)
 
 
+# ensemble performance by dataset
 ensemble_plot %>%
   group_by(dataset)%>%
   summarise(
@@ -1223,14 +1368,18 @@ ensemble_plot %>%
 
 ## Combo Figure of folds + ensemble
 
+Combine the 3 fold plots + the ensemble plot into one figure.
+
 ```{r}
 library(grid)
 
+# layout: 3 fold plots on top, ensemble plot centered underneath
 tvt_plot_layout <- "
 AABBCC
 #DDDD#
 "
 
+# fold plots with the y axis title dropped for folds 2 + 3
 fold_1_clean <- fold_plots[[1]]
 
 fold_2_clean <- fold_plots[[2]] + 
@@ -1239,6 +1388,7 @@ fold_2_clean <- fold_plots[[2]] +
 fold_3_clean <- fold_plots[[3]] + 
   theme(axis.title.y = element_blank())
 
+# combine everything with a shared legend at the bottom
 combined_layout <- wrap_plots(
   fold_plots[[1]], fold_plots[[2]], fold_plots[[3]], 
   ensemble_plot_layout,                                
@@ -1262,12 +1412,16 @@ ggsave("docs/uclp_dss/figs/paper_figs/toc_model_combined_folds_ensemble_plot.png
 
 # Baseline fDOM vs TOC signal
 
+Baseline check: how does the xgboost ensemble compare to simple linear models of TOC (fDOM, fDOM + turbidity, fDOM + turbidity + SC)?
+
 ```{r}
 
+# linear models fit on the training data only
 training_lm <- lm(TOC ~ FDOMc, data = samples_w_preds %>% filter(group != "Testing"))
 training_lm_turb_fdom <- lm(TOC ~ FDOMc + Turbidity, data = samples_w_preds %>% filter(group != "Testing"))
 training_lm_turb_fdom_sc <- lm(TOC ~ FDOMc + Turbidity + `Specific Conductivity`, data = samples_w_preds %>% filter(group != "Testing"))
 
+# predict with the linear models + add the ensemble predictions, long format so each model is a panel
 apply_baseline <- full_dataset%>%
   mutate(pred_baseline = predict(training_lm, newdata = full_dataset), 
          pred_baseline_turb_fdom = predict(training_lm_turb_fdom, newdata = full_dataset), 
@@ -1277,6 +1431,7 @@ apply_baseline <- full_dataset%>%
   pivot_longer(cols = starts_with("pred"), names_to = "model", values_to = "preds")
 
 
+# obs vs pred for each model colored by train/test group
 ggplot(apply_baseline, aes(x = TOC, y = preds, color = group)) +
   geom_point(size = 3, alpha = 0.6) +
   geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "black") +
@@ -1298,6 +1453,7 @@ ggplot(apply_baseline, aes(x = TOC, y = preds, color = group)) +
   )
 
 
+# RMSE, MAE + R2 for each model by group
 apply_baseline %>%
   group_by(group, model)%>%
   summarise(
@@ -1311,8 +1467,11 @@ apply_baseline %>%
 
 ## Calc Sitewise RMSE, Bias and MAE
 
+Site level error metrics for the ensemble (RMSE, MAE, bias, R2). The join to the matchup file is just to get the site `id` back onto each row.
+
 ```{r}
 
+# join site id back in (matching on fold_id + TOC + SC), summarize ensemble performance by group + site
 samples_w_preds%>%
   left_join(read_parquet( here("data", "derived", "matchup_datasets",
        "finalized_modeling_set_20260518.parquet"))%>%select(id, fold_id,TOC, `Specific Conductivity`), by = c("fold_id", "TOC", "Specific Conductivity"))%>%
@@ -1333,19 +1492,26 @@ Ok so we do seem to do better than simpler lms, especially on the test set, whic
 
 ## Prep TS for model and apply
 
+Scale the hourly sensor record with the training scaling parameters and run it through the 3 fold models to get a TOC time series (ensemble mean + min/max across folds).
+
 ```{r}
 
+# features used by the model
 feats <- xgb.importance(rt_model[[1]]$model)$Feature
+# helpers to match grab samples to sensor data + scale new data with the training stats
 source("src/modeling/create_grab_sensor_matchup.R")
 source("src/modeling/apply_training_scale.R")
+# scaling parameters from the training data (same version as the model)
 scaling_params_20260518 <- read_parquet(paste0("data/derived/model_scaling_parameters/scaling_params_toc_", version,".parquet"))
 
+# scale the sensor data, keep site + timestamp + model features
 sensor_ts <- apply_training_scale(new_data = sensor_final, 
                                   scaling_params = scaling_params_20260518,
                                   features = feats, 
                                   )%>%
   dplyr::select(site, DT_round, any_of(feats))
 
+# predict on the sensor time series with all 3 folds (summarized to 3 hour intervals)
 source("src/modeling/predict_model_ts.R")
 
 sensor_ts_w_preds <- predict_model_ts(
@@ -1354,10 +1520,12 @@ sensor_ts_w_preds <- predict_model_ts(
   target_col = "TOC",summary_interval = "3 hours"
 )
 
+# grab samples for the matchups below
 source("src/collation/load_grab_sample_data.R")
 water_chem <- load_grab_sample_data()%>%
   mutate(site = site_code)
 
+# where the paper figs get saved
 paper_dir <- here("docs", "uclp_dss", "figs", "paper_figs")
 
 ```
@@ -1365,15 +1533,20 @@ paper_dir <- here("docs", "uclp_dss", "figs", "paper_figs")
 
 ## Example 1: CHD 2025
 
+Snowmelt 2025 example at Chambers Outflow (CHD). Left: obs vs predicted TOC for grab samples matched to a sensor prediction (6 hour window). Right: predicted TOC time series (ensemble mean + min/max range) with the grab samples on top.
+
 ```{r}
 
+# ROSS grab samples with TOC at chd (Apr 15 - Jul 1 2025)
 chd_grabs <- water_chem %>%
   filter( site == "chd", collector == "ROSS", !is.na(TOC), DT_sample >= ymd("2025-04-15"), DT_sample <= ymd("2025-07-01"))
+# sensor predictions at chd (May 1 - Jul 1)
 chd_sensor  <- sensor_ts_w_preds %>%
   filter(site == "chd", DT_round >= ymd("2025-05-01") & DT_round <= ymd("2025-07-01"))%>%
   #add in some NA's to go between 4/1 and 5/1 when there are no grabs to show that the model is still making predictions but we just don't have any samples to compare to
   complete(DT_round = seq(ymd("2025-04-15"), ymd("2025-05-01"), by = "1 day")) 
 
+# match grab samples to sensor predictions (6 hour window)
 chd_matches <- create_grab_sensor_matchup(water_chem_df = chd_grabs,
                                        sensor_df = chd_sensor,
                                        features = c("TOC_guess_min", "TOC_guess_max", "TOC_guess_ensemble"),
@@ -1388,6 +1561,7 @@ matches_range <- c(
   max(c(chd_matches$TOC, chd_matches$TOC_guess_max), na.rm = TRUE) + 0.2
 )
 
+# RMSE, R2, bias + n for the matched samples, and the label text for the plot
 chd_metrics <-   chd_matches %>%
   summarise(
     RMSE = rmse(TOC, TOC_guess_ensemble),
@@ -1474,6 +1648,7 @@ chd_ts_plot <- chd_sensor %>%
     panel.grid.minor = element_blank()
   )
 
+# put the two panels together
 chd_combo <-   chd_obs_pred + chd_ts_plot + 
   plot_layout(ncol = 2, widths = c(1, 1.4)) + 
   plot_annotation(
@@ -1499,12 +1674,17 @@ ggsave(here(paper_dir, paste0("chd_20250501_20250701_toc.png")),
 
 ## Example : PBD 2025
 
+Snowmelt 2025 example at CLP Canyon Mouth (PBD). Left: obs vs predicted TOC for grab samples matched to a sensor prediction (6 hour window). Right: predicted TOC time series (ensemble mean + min/max range) with the grab samples on top.
+
 ```{r}
+# ROSS grab samples with TOC at pbd (Apr 15 - Jul 1 2025)
 pbd_grabs <- water_chem %>%
   filter( site == "pbd", collector == "ROSS", !is.na(TOC), DT_sample >= ymd("2025-04-15"), DT_sample <= ymd("2025-07-01"))
+# sensor predictions at pbd (Apr 15 - Jul 1)
 pbd_sensor  <- sensor_ts_w_preds %>%
   filter(site == "pbd", DT_round >= ymd("2025-04-15") & DT_round <= ymd("2025-07-01"))
 
+# match grab samples to sensor predictions (6 hour window)
 pbd_matches <- create_grab_sensor_matchup(water_chem_df = pbd_grabs,
                                        sensor_df = pbd_sensor,
                                        features = c("TOC_guess_min", "TOC_guess_max", "TOC_guess_ensemble"),
@@ -1520,6 +1700,7 @@ matches_range <- c(
   max(c(pbd_matches$TOC, pbd_matches$TOC_guess_max), na.rm = TRUE) + 0.2
 )
 
+# RMSE, R2, bias + n for the matched samples, and the label text for the plot
 pbd_metrics <-   pbd_matches %>%
   summarise(
     RMSE = rmse(TOC, TOC_guess_ensemble),
@@ -1607,6 +1788,7 @@ pbd_ts_plot <- pbd_sensor %>%
     panel.grid.minor = element_blank()
   )
 
+# put the two panels together
 pbd_combo <-   pbd_obs_pred + pbd_ts_plot + 
   plot_layout(ncol = 2, widths = c(1, 1.4)) + 
   plot_annotation(
@@ -1632,12 +1814,17 @@ ggsave(here(paper_dir, paste0("pbd_20250501_20250701_toc.png")),
 
 ## Example 5: sfm 2025
 
+Snowmelt 2025 example at South Fork CLP (SFM). Left: obs vs predicted TOC for grab samples matched to a sensor prediction (6 hour window). Right: predicted TOC time series (ensemble mean + min/max range) with the grab samples on top.
+
 ```{r}
+# ROSS grab samples with TOC at sfm (Apr 15 - Jul 1 2025)
 sfm_grabs <- water_chem %>%
   filter( site == "sfm", collector == "ROSS", !is.na(TOC), DT_sample >= ymd("2025-04-15"), DT_sample <= ymd("2025-07-01"))
+# sensor predictions at sfm (Apr 15 - Jul 1)
 sfm_sensor  <- sensor_ts_w_preds %>%
   filter(site == "sfm", DT_round >= ymd("2025-04-15") & DT_round <= ymd("2025-07-01")) 
 
+# match grab samples to sensor predictions (6 hour window)
 sfm_matches <- create_grab_sensor_matchup(water_chem_df = sfm_grabs,
                                        sensor_df = sfm_sensor,
                                        features = c("TOC_guess_min", "TOC_guess_max", "TOC_guess_ensemble"),
@@ -1652,6 +1839,7 @@ matches_range <- c(
   max(c(sfm_matches$TOC, sfm_matches$TOC_guess_max), na.rm = TRUE) + 0.2
 )
 
+# RMSE, R2, bias + n for the matched samples, and the label text for the plot
 sfm_metrics <-   sfm_matches %>%
   summarise(
     RMSE = rmse(TOC, TOC_guess_ensemble),
@@ -1740,6 +1928,7 @@ sfm_ts_plot <- sfm_sensor %>%
     panel.grid.minor = element_blank()
   )
 
+# put the two panels together
 sfm_combo <-   sfm_obs_pred + sfm_ts_plot + 
   plot_layout(ncol = 2, widths = c(1, 1.4)) + 
   plot_annotation(
@@ -1765,9 +1954,11 @@ ggsave(here(paper_dir, paste0("sfm_20250501_20250701_toc.png")),
 SFM, CHD, PBD in single plot
 
 ```{r}
+# panel tags for the stacked figure (blanks are for the time series panels)
 row_tags <- c("(a) PBD ","", "(b) SFM ","", "(c) CHD ")
 
 # 2. Combine the plots and apply annotation
+# one row per site (PBD, SFM, CHD): obs vs pred on the left, time series on the right
 (pbd_obs_pred + pbd_ts_plot) / 
 (sfm_obs_pred + sfm_ts_plot) / 
 (chd_obs_pred + chd_ts_plot) + 
@@ -1797,13 +1988,18 @@ ggsave(here(paper_dir, paste0("supercombo_20250501_20250701_toc.png")),
 
 ## Example 6: udall 2025
 
+Snowmelt 2025 example at CLP at Lincoln St USGS Gage (Udall). Left: obs vs predicted TOC for grab samples matched to a sensor prediction (6 hour window). Right: predicted TOC time series (ensemble mean + min/max range) with the grab samples on top.
+
 ```{r}
 
+# ROSS grab samples with TOC at udall (Apr 15 - Jul 1 2025)
 udall_grabs <- water_chem %>%
   filter( site == "udall", collector == "ROSS", !is.na(TOC), DT_sample >= ymd("2025-04-15"), DT_sample <= ymd("2025-07-01"))
+# sensor predictions at udall (Apr 15 - Jul 1)
 udall_sensor  <- sensor_ts_w_preds %>%
   filter(site == "udall", DT_round >= ymd("2025-04-15") & DT_round <= ymd("2025-07-01")) 
 
+# match grab samples to sensor predictions (6 hour window)
 udall_matches <- create_grab_sensor_matchup(water_chem_df = udall_grabs,
                                        sensor_df = udall_sensor,
                                        features = c("TOC_guess_min", "TOC_guess_max", "TOC_guess_ensemble"),
@@ -1818,6 +2014,7 @@ matches_range <- c(
   max(c(udall_matches$TOC, udall_matches$TOC_guess_max), na.rm = TRUE) + 0.2
 )
 
+# RMSE, R2, bias + n for the matched samples, and the label text for the plot
 udall_metrics <-   udall_matches %>%
   summarise(
     RMSE = rmse(TOC, TOC_guess_ensemble),
@@ -1905,6 +2102,7 @@ udall_ts_plot <- udall_sensor %>%
     panel.grid.minor = element_blank()
   )
 
+# put the two panels together
 udall_combo <-   udall_obs_pred + udall_ts_plot + 
   plot_layout(ncol = 2, widths = c(1, 1.4)) + 
   plot_annotation(
@@ -1934,8 +2132,11 @@ plot storm, TOC + Q
 Then calc flux at each site
 then compare ranges of estimates
 
+Exploratory: predicted TOC + flow at the sites with a flow gage, and TOC flux (TOC x flow) from the ensemble min, mean + max.
+
 ```{r}
 
+# sites with a flow gage + the matching DWR station abbreviation
 flow_gage_sites <- tibble(site = c("chd", "pbd", "sfm", "udall", "elc", "riverbluffs"),
                           abbrev = c("JWCCHACO", "CLAFTCCO", "CLASRKCO", "CLAFORCO","CLABOXCO", "CLARIVCO"))
 
@@ -1953,6 +2154,7 @@ flow_data <- map2_dfr(flow_gage_sites$abbrev, flow_gage_sites$site,
 library(scales)
 
 # 1. Build the dataframe
+# TOC flux = TOC (mg/L) x flow (cfs) x 2.446 -> kg/day, for the ensemble mean, min + max
 flux_2025 <- sensor_ts_w_preds %>%
   filter(year(DT_round) == 2025 & site %in% flow_gage_sites$site) %>%
   left_join(flow_data, by = c("DT_round", "site")) %>%
@@ -1972,6 +2174,7 @@ flow_range <- range(pmax(flux_2025$flow_cfs_3hr, 0.1, na.rm = TRUE), na.rm = TRU
 
 # 3. Plot 
 
+# interactive look at predicted TOC at the downstream sites (flux ribbon is commented out)
 ggplotly(flux_2025%>%
   filter(#between(x = DT_round,low = ymd("2025-08-15"),  upper = ymd("2025-09-15")), 
          site %in% c("pbd", "udall", "elc", "riverbluffs")) %>%
@@ -2007,6 +2210,8 @@ ggplot(flux_2025, aes(x = flow_cfs_3hr, y = TOC_guess_ensemble, color = doy)) +
 
 
 ## Prep Training Data
+
+Build the training data for the intake TOC forecast: intake TOC + canyon mouth flow + a SNOTEL snowpack index (PC1 of SWE across the SNOTEL sites in the HUC) + melt rates calculated from that index.
 
 ```{r}
 # intake TOC
@@ -2056,6 +2261,7 @@ snotel <- tibble(swe_pca = pca_snotel$x[,1], date = snotel_matrix$date)
 # calculate melt from PCA statistic
 snotel <- snotel %>% 
   arrange(date) %>% 
+  # dates 14, 7 + 3 days back so we can pull the snowpack index from those days
   mutate(date_m14 = date - days(14), 
          date_m7 = date - days(7),
          date_m3 = date - days(3)) %>%
@@ -2082,6 +2288,7 @@ snotel <- snotel %>%
             date_m7, swe_pca_lag7, 
             date_m3, swe_pca_lag3))
 
+# training dataset: intake TOC + canyon mouth flow + snowpack/melt, joined by date
 intake_flow_swe <- left_join(fc_intake, flow_data) %>% 
   left_join(snotel)
 ```
@@ -2092,13 +2299,16 @@ Given the 16 years of data, we're going to be cautious from the top and pull out
 a test set of 2 years of data.
 
 ```{r}
+# hold out 2017 + 2024 as the test years
 test_years <- c(2017, 2024)
 
+# test = held out years, training = everything else
 test <- intake_flow_swe %>% 
   filter(year %in% test_years)
 
 training <- anti_join(intake_flow_swe, test)
 
+# TOC time series with the test years in red
 ggplot(intake_flow_swe, aes(x = date, y = mean_TOC)) +
   geom_line() +
   geom_point(data = test, aes(x = date, y = mean_TOC), color = "red") +
@@ -2115,20 +2325,25 @@ ggsave(here(paper_dir, paste0("intake_toc_test_train_split.png")),
 
 ### Plot comparing training and testing data for TOC
 
+Distribution of TOC in the training vs testing years (density, medians in the subtitle).
+
 ```{r}
 
+# stack training + testing with a label
 all_data <- bind_rows(
   training %>% mutate(dataset = "Training"),
   test %>% mutate(dataset = "Testing")
 )%>%
   mutate(dataset = factor(dataset, levels = c("Training", "Testing")))
 
+# median TOC + n for each set (goes in the subtitle)
 medians <- all_data %>%
   group_by(dataset) %>%
   summarise(median_TOC = median(mean_TOC, na.rm = TRUE))
 
 label<- paste0("Training Median: ", round(medians$median_TOC[medians$dataset == "Training"], 2), " mg/L (n: ",nrow(training) ,")\n",
                "Testing Median: ", round(medians$median_TOC[medians$dataset == "Testing"], 2), " mg/L (n: ",nrow(test) ,")")
+# density of TOC for training vs testing
 ggplot(all_data, aes(x = mean_TOC, fill = dataset))+
   geom_density(alpha = 0.8) +
   scale_fill_manual(values = c("Training" = "#256BF5", "Testing" = "#E70870")) +
@@ -2157,10 +2372,12 @@ ggplot(all_data, aes(x = mean_TOC, fill = dataset))+
 ### Just using day of year.
 
 ```{r}
+# day of year only (cyclic spline so the end of the year wraps to the start)
 gam_doy <- gam(mean_TOC ~ s(doy, bs = "cc", k = 20),
                data = training, 
                method = "REML")
 
+# diagnostics (see the notes on gam.check further down)
 gam.check(gam_doy)
 ```
 
@@ -2171,6 +2388,7 @@ capturing more variation), but there's a lot of variation at the high end.
 ### Using doy + canyon mouth as additive.
 
 ```{r}
+# doy + canyon mouth flow, additive
 gam_doy_q <- gam(mean_TOC ~ s(doy, bs = "cc") + s(canyon_mouth_cfs),
                  data = training,
                  method = "REML")
@@ -2183,6 +2401,7 @@ This looks really good! Model diagnostics are good too.
 Let's add some complexity using some interaction for doy/canyon mouth
 ### Interaction of doy and canyon mouth flow
 ```{r}
+# doy + flow + a doy x flow interaction (ti() is just the interaction part)
 gam_doy_q_inter <- gam(
   mean_TOC ~ 
     s(doy, bs = "cc") +
@@ -2200,6 +2419,7 @@ Even better still!
 Now, let's add some snowpack info.
 ### Interaction of doy, flow, and snowpack (inst PCA)
 ```{r}
+# model above + SWE (snowpack PC1)
 gam_doy_q_inter_swe <- gam(
   mean_TOC ~ 
     s(doy, bs = "cc") +
@@ -2219,6 +2439,7 @@ decreased in significance and the swe values don't look great diagnostically.
 A little better in diagnostics, let's do an interaction term for q and swe.
 ### Interaction of doy, flow, and snowpack (inst PCA) with interaction 
 ```{r}
+# doy + flow + SWE with a flow x SWE interaction instead
 gam_doy_q_swe_inter <- gam(
   mean_TOC ~ 
     s(doy, bs = "cc") +
@@ -2240,6 +2461,7 @@ swe pca data.
 Let's try using 7 day melt rate, with interaction term for melt rate and canyon mouth
 ### Interaction of doy, flow, and 7-day melt rate with interaction for q and melt rate
 ```{r}
+# doy + flow + 7 day melt rate with a melt x flow interaction
 gam_doy_q_swe_melt_7 <- gam(
   mean_TOC ~ 
     s(doy, bs = "cc") +
@@ -2257,6 +2479,7 @@ Same but 14 day melt rate
 ### Interaction of doy, flow, and 14-day melt rate with interaction for q and melt rate
 
 ```{r}
+# same but with the 14 day melt rate
 gam_doy_q_swe_melt_14 <- gam(
   mean_TOC ~ 
     s(doy, bs = "cc") +
@@ -2271,6 +2494,7 @@ gam.check(gam_doy_q_swe_melt_14)
 ```
 ### Remove DOY
 ```{r}
+# 14 day melt model without doy
 gam_q_swe_melt_14 <- gam(
   mean_TOC ~ 
     s(canyon_mouth_cfs, bs = "tp") +
@@ -2282,7 +2506,7 @@ gam_q_swe_melt_14 <- gam(
 
 gam.check(gam_q_swe_melt_14)
 
-# apply to test set
+# compare predictions with and without doy (on the training data)
 training%>%
   mutate(group = "Training") %>%
   mutate(pred_TOC_no_doy = predict(gam_q_swe_melt_14, newdata = .), 
@@ -2323,9 +2547,12 @@ a smaller parameterization space.
 
 # Cross Eval
 
+Leave one year out cross validation of the DOY + Q + 14 day melt GAM on the training years: fit on all training years but one, validate on the held out year, then use the fold models as an ensemble.
+
 ```{r}
 
 
+# list for the fold models + their validation stats
 gam_models <- list()
 # Create an empty list to store prediction dataframes for plotting later
 plot_data_list <- list()
@@ -2402,6 +2629,7 @@ ggplot(all_plot_data, aes(x = mean_TOC, y = pred_TOC, color = Data_Type)) +
   ROSS_theme
 
 
+# ensemble: predict on all the training data with every fold model
 ensemble_list <- list()
 
 for(i in names(gam_models)) {
@@ -2467,8 +2695,11 @@ ggplotly(ggplot(ensemble_summary, aes(x = mean_TOC, y = Ensemble_Pred)) +
 
 ### Make plots of Obs vs pred for each model on training
 
+Obs vs pred on the training data for each GAM, with RMSE, MAE + bias in each panel.
+
 ```{r}
 
+# predict with every GAM on the training data, long format so each model is a panel
 training_plot <- training %>%
   mutate(
     "DOY Model" = predict(gam_doy, .),
@@ -2502,6 +2733,7 @@ perf_stats <- training_plot %>%
   mutate(label = sprintf("RMSE: %.2f\nMAE: %.2f\nBias: %.2f", RMSE, MAE, Bias))
 
 
+# obs vs pred for the models we're comparing, stats label on each
 training_plots <- ggplot(training_plot%>%filter(model %in% c("DOY Model", "DOY + Q Model", "DOY + Q + SWE 7d" , "DOY + Q + SWE 7d Model", "DOY + Q + SWE 14d Model")), aes(x = mean_TOC, y = pred_TOC)) +
   geom_point(color = "#002EA3", alpha = 0.4) +
   geom_abline(slope = 1, intercept = 0) +
@@ -2540,8 +2772,11 @@ Interesting. That 14 day melt rate seems to help tighten up the upper end a litt
 
 ## Apply to test set
 
+Same as above but for the held out test years (2017 + 2024).
+
 ```{r}
 
+# predict with every GAM on the test years
 test_plot <- test %>%
   mutate(
     "DOY Model" = predict(gam_doy, .),
@@ -2575,6 +2810,7 @@ perf_stats_test <- test_plot %>%
   mutate(label = sprintf("RMSE: %.2f\nMAE: %.2f\nBias: %.2f", RMSE, MAE, Bias))
 
 
+# obs vs pred on the test years
 test_plots <- ggplot(test_plot%>%filter(model %in% c("DOY Model", "DOY + Q Model", "DOY + Q + SWE 7d Model", 
              "DOY + Q + SWE 14d Model")),
        aes(x = mean_TOC, y = pred_TOC)) +
@@ -2619,8 +2855,11 @@ testing.
 
 ## Train Test Plots 
 
+Combine the training + test results into one figure (train in blue, test in pink) with both sets of stats in each panel.
+
 ```{r}
 
+# stack training + test predictions for the 4 models in the figure
 combined_plot_data <- bind_rows(
   training_plot %>% mutate(Dataset = "Training Data"),
   test_plot %>% mutate(Dataset = "Test Data")
@@ -2701,7 +2940,10 @@ ggsave(
 
 ## Save Models
 
+Save the GAMs we're carrying forward (DOY + Q, DOY + Q + 7 day melt, DOY + Q + 14 day melt).
+
 ```{r}
+# files are versioned by date
 write_rds(gam_doy_q_swe_melt_14, here("data/derived/models/TOC_intake/TOC_intake_GAM_Q_swe-melt14_v2026-07-01.rds"))
 write_rds(gam_doy_q_inter, here("data/derived/models/TOC_intake/TOC_intake_GAM_Q_doy_v2026-07-01.rds"))
 write_rds(gam_doy_q_swe_melt_7, here("data/derived/models/TOC_intake/TOC_intake_GAM_Q_swe-melt7_v2026-07-01.rds"))
@@ -2711,6 +2953,8 @@ write_rds(gam_doy_q_swe_melt_7, here("data/derived/models/TOC_intake/TOC_intake_
 
 ## Fancy Model Visualization
 
+
+3D surfaces of the 14 day melt GAM for each pair of predictors.
 
 ```{r}
 
@@ -2724,6 +2968,7 @@ write_rds(gam_doy_q_swe_melt_7, here("data/derived/models/TOC_intake/TOC_intake_
 #   method = "REML"
 # )
 
+# vis.gam surfaces (the remaining predictor is held constant)
 doy_cfs_3d <- vis.gam(gam_doy_q_swe_melt_14,
         view = c("doy", "canyon_mouth_cfs"),
         plot.type = "persp",
@@ -2743,7 +2988,11 @@ doy_melt_3d <- vis.gam(gam_doy_q_swe_melt_14,
 ```
 
 ### Decision Space Heat Map
+
+Heat maps of predicted TOC across a grid of day of year, flow + 14 day melt rate. Each panel averages over the third variable.
+
 ```{r}
+# prediction grid: 50 values of each predictor across the training data range
 newdata <- expand.grid(
   doy = seq(min(training$doy, na.rm = TRUE), 
             max(training$doy, na.rm = TRUE), 
@@ -2860,6 +3109,9 @@ set, but it will give us an idea of the added uncertainty for a 30-day forecast.
 We're using 2023-2025 here because those are the HEFS forecasts easily available 
 to us.
 ## Read in Intake Data
+
+Intake TOC for 2023-2025 only (the years we have HEFS forecasts for).
+
 ```{r}
 
 # intake TOC
@@ -2869,6 +3121,8 @@ fc_intake <- read_csv(here("data/collated/FC_intake/fc_intake_TOC_record_2010-20
 ```
 
 ## And grab Snotel data
+
+SNOTEL for 2023-2025. This time the saved PCA from the training data gets applied (not refit) so PC1 means the same thing as it did in training.
 
 ```{r}
 # grab snotel sites in the HUC
@@ -2926,6 +3180,7 @@ Grab forecasted data (for our operational statistics) - these data were gathered
 `modeling/external_forecasts/HEFS_canyon_mouth_23-25.Rmd`
 
 ```{r}
+# HEFS ensemble forecasts of canyon mouth flow (2023-2025)
 forecasted_q <- read_parquet(here("data/raw/external_datasets/flow_forecast_HEFS/HEFS_2023_2025_forecast.parquet")) %>% 
   # each of the forecasts start at noon, and we want the daily average, so we'll 
   # subtract 12 to get an average of the "next day"
@@ -2943,7 +3198,11 @@ forecasted_q_vert <- forecasted_q %>%
 ```
 
 ### HEFs vs observed flow at the canyon mouth
+
+How good are the HEFS flow forecasts themselves? CRPS, mean error + CRPS skill score (vs a day of year climatology from 2010-2022) by forecast horizon (1-7 days).
+
 ```{r}
+# observed daily flow at the canyon mouth (doy 60-300 only)
 flow_data <- get_sw_ts(abbrev = "CLAFTCCO",
                        start_date = "2010-01-01",
                        end_date = "2026-12-31",
@@ -2954,6 +3213,7 @@ flow_data <- get_sw_ts(abbrev = "CLAFTCCO",
          doy = yday(date))%>%
   filter(doy>=60, doy <= 300)
 
+# CRPS of the HEFS ensemble vs observed flow for each forecast day + horizon (1-7 days)
 crps_flow_hefs <- forecasted_q_vert %>%
   mutate(horizon = as.numeric(date_24h - date)) %>%
   inner_join(flow_data, by = c("date_24h" = "date"))%>%
@@ -2969,6 +3229,7 @@ filter(!is.na(canyon_mouth_cfs), !is.na(canyon_mouth_cfs_obs))%>%
     .groups = "drop"
   )%>%filter(crps_daily > 1)# filter out some of the very low CRPS values to make the plot more readable
 
+# CRPS by horizon (log y axis)
 HEFs_CRPS <- ggplot(crps_flow_hefs, aes(x = horizon, y = crps_daily)) +
   geom_boxplot(aes(group = horizon), fill = "grey80", outlier.alpha = 0.4) +
   theme_bw(base_size = 14) +
@@ -2992,6 +3253,7 @@ HEFs_CRPS <- ggplot(crps_flow_hefs, aes(x = horizon, y = crps_daily)) +
     strip.text.y = element_text(angle = -90)
   )
 
+# error stats (ME, MAE, RMSE) by horizon using the ensemble mean
 bias_by_horizon_hefs <- forecasted_q_vert %>%
   mutate(horizon = as.numeric(date_24h - date)) %>%
   inner_join(flow_data, by = c("date_24h" = "date"))%>%
@@ -3009,6 +3271,7 @@ filter(!is.na(canyon_mouth_cfs), !is.na(canyon_mouth_cfs_obs))%>%
     .groups = "drop"
   )
 
+# mean error by horizon
 HEFs_ME <- ggplot(bias_by_horizon_hefs, aes(x = horizon, y = ME))+
   geom_col(fill = "#256BF5", alpha = 0.9) +
   geom_hline(yintercept = 0, linetype = "dashed") +
@@ -3029,6 +3292,7 @@ HEFs_ME <- ggplot(bias_by_horizon_hefs, aes(x = horizon, y = ME))+
   )
 
 
+# baseline for the skill score - mean + sd of flow by day of year (2010-2022)
 flow_baseline_model <- flow_data %>%
   filter(between(year, 2010, 2022))%>%
   group_by(doy) %>%
@@ -3037,6 +3301,7 @@ flow_baseline_model <- flow_data %>%
             n = n())
 
 
+# CRPS of the baseline (normal dist from the doy mean + sd) for each day in 2023-2025
 crps_baseline_mapped_hefs <- flow_data %>%
   filter(between(year, 2023, 2025)) %>%
   select(date, canyon_mouth_cfs_obs) %>%
@@ -3057,6 +3322,7 @@ crps_skill_results_hefs <- crps_flow_hefs%>%
     crps_raw_diff = crps_daily - crps_baseline
   )
 
+# aggregate skill by horizon (1 - mean model CRPS / mean baseline CRPS)
 crps_skill_hefs_aggregate <- crps_skill_results_hefs %>%
   group_by(horizon) %>%
   summarize(
@@ -3066,6 +3332,7 @@ crps_skill_hefs_aggregate <- crps_skill_results_hefs %>%
     aggregate_crpss = 1 - (mean_model_crps / mean_baseline_crps),
     .groups = "drop"
   )
+# aggregate CRPSS by horizon
 ggplot(crps_skill_hefs_aggregate, aes(x = horizon, y = aggregate_crpss)) +
   geom_col(fill = "#256BF5", alpha = 0.9) +
   geom_hline(yintercept = 0, linetype = "dashed") +
@@ -3086,6 +3353,7 @@ ggplot(crps_skill_hefs_aggregate, aes(x = horizon, y = aggregate_crpss)) +
   )
 
 
+# CRPSS by horizon (violins, yellow diamond = median)
 HEFs_CRPSS <- crps_skill_results_hefs%>%
   filter(horizon < 7)%>%
 ggplot(., aes(x = horizon, y = crps_skill_score))+
@@ -3106,6 +3374,7 @@ geom_violin(aes(group = horizon))+
         strip.text = element_text(size = 16, face = "bold"), 
         strip.text.y = element_text(angle = -90)
   )
+# combine CRPS, CRPSS + mean error
 HEFs_analysis_plot <-  HEFs_CRPS +HEFs_CRPSS + HEFs_ME + 
   plot_layout(ncol = 3, guides = "collect") +
   plot_annotation(
@@ -3131,14 +3400,17 @@ ggsave(HEFs_analysis_plot,
 
 ## Create datasets to forecast on
 
+Join the intake TOC dates to the HEFS ensemble members (one row per member per forecast date) and add the snowpack/melt variables to make the datasets the GAMs predict on.
+
 ```{r}
-# join with location data, and reduce columns
+# join intake TOC dates to the HEFS ensemble members, and reduce columns
 toc_q <- left_join(fc_intake, forecasted_q_vert,
                    relationship = "one-to-many") %>%
   filter(!is.na(canyon_mouth_cfs)) %>% 
   select(date, date_24h, year, canyon_mouth_cfs)  %>% 
   mutate(doy = yday(date_24h))
 
+# add snowpack + melt rate for the SWE models (drops days without SNOTEL data)
 toc_q_swe <- left_join(toc_q, snotel) %>%
   filter(!is.na(swe_pca)) %>% 
   select(date, date_24h, year, canyon_mouth_cfs, swe_pca, melt_rate_14d, melt_rate_7d)  %>% 
@@ -3148,11 +3420,16 @@ toc_q_swe <- left_join(toc_q, snotel) %>%
 
 ## Load models
 
+Point the model names used below at the GAMs fit above. The commented out lines read the saved .rds versions instead.
+
 ```{r}
+# DOY + Q model
 q_doy_int <- gam_doy_q_inter
 #q_doy_int <- read_rds(here("data/derived/models/TOC_intake/TOC_intake_GAM_Q_doy_v2026-07-01.rds"))
+# DOY + Q + 14 day melt model
 q_doy_swe <- gam_doy_q_swe_melt_14
 #q_doy_swe <- read_rds(here("data/derived/models/TOC_intake/TOC_intake_GAM_Q_swe-melt14_v2026-07-01.rds"))
+# DOY + Q + 7 day melt model
 q_doy_swe_7d <- gam_doy_q_swe_melt_7
 #q_doy_swe_7d <- read_rds(here("data/derived/models/TOC_intake/TOC_intake_GAM_Q_swe-melt7_v2026-07-01.rds"))
 
@@ -3161,7 +3438,10 @@ q_doy_swe_7d <- gam_doy_q_swe_melt_7
 ## Apply models
 
 
+Predict TOC for every ensemble member + forecast horizon (1-7 days) with each model, then summarize across members (median + 10th - 90th percentile) and compare to observed intake TOC.
+
 ```{r}
+# horizon = days between forecast date + the date being forecast (keep 1-7), predict with all 3 models
 toc_q_swe <- toc_q_swe %>% 
   mutate(horizon = as.integer(date_24h - date))%>%
   filter( horizon <= 7 & horizon > 0 )%>%
@@ -3200,6 +3480,7 @@ plot_data_sum_23_25 <- plot_data_23_25 %>%
 
 plot_data_sum_23_25%>%
   filter(horizon_label %in% c("1 Day","3 Days","7 Days"))%>%
+# obs vs pred (median + 10th-90th percentile range) for the 1, 3 + 7 day horizons
 ggplot(., aes(x = mean_TOC, y = med_pred)) + 
   geom_linerange(aes(ymin = lower_bound, ymax = upper_bound), alpha = 0.5, color = "grey30") +
   geom_point(alpha = 0.7, size = 2) +
@@ -3236,6 +3517,7 @@ And get some performance stats, including Continuous Ranked Probability Score
 to MAE in determinisitic forecasts.
 
 ```{r, fig.dim=c(6, 3), message = FALSE}
+# for each horizon (1-7 days) line up forecasts with observed TOC, summarize the ensemble (mean + sd) per model, only keep days with > 10 members
 crps_2023_2025 <- map(seq(1:7),
     ~ toc_q_swe %>% 
       mutate(date = date + days(.x)) %>% 
@@ -3252,6 +3534,7 @@ crps_2023_2025 <- map(seq(1:7),
                 .by = c(horizon, date, mean_TOC))) %>% 
   bind_rows() %>% 
   filter(n > 10) %>% 
+  # CRPS for each day using a normal distribution from the ensemble mean + sd
   rowwise() %>% 
   mutate(crps_daily_swe = verification::crps(mean_TOC, c(mean_toc_pred_swe, sd_toc_pred_swe))$crps, 
          crps_daily_swe_7d = verification::crps(mean_TOC, c(mean_toc_pred_swe_7d, sd_toc_pred_swe_7d))$crps,
@@ -3269,6 +3552,7 @@ crps_2023_2025 <- map(seq(1:7),
     model = factor(model, levels = c("DOY + Q Model", "DOY + Q + SWE 7d Model", "DOY + Q + SWE 14d Model")), # Ensure the model factor levels are in the desired order
   horizon_label = if_else(horizon == 1, "1 Day",paste(horizon,"Days")))
 
+# CRPS by horizon, one panel per model
 crps_23_25_plot <- ggplot(crps_2023_2025, aes(x = horizon, y = crps_daily)) +
   geom_boxplot(aes(group = horizon)) +
   #geom_dotplot( aes(fill = model, group = horizon),binaxis = "y", stackdir = "center", dotsize = 0.5, position = position_dodge(width = 0.5)) +
@@ -3295,7 +3579,10 @@ ggsave(
 
 ## TOC CRPSS 23-25
 
+CRPS skill score vs a climatology baseline of intake TOC by day of year (2023-2025 excluded).
+
 ```{r, fig.dim=c(6, 3), message = FALSE}
+# baseline forecast - mean + sd of TOC by day of year (excluding 2023-2025)
 TOC_baseline <- all_data%>%
   filter(!between(year, 2023, 2025))%>%
   group_by(doy) %>%
@@ -3310,6 +3597,7 @@ TOC_baseline <- all_data%>%
 
 
 
+# CRPS of the baseline on each observed day in 2023-2025
 crps_baseline_mapped <- fc_intake %>%
   select(date, mean_TOC) %>%
   mutate(doy = yday(date)) %>%
@@ -3329,6 +3617,7 @@ crps_skill_results <- crps_2023_2025 %>%
     crps_raw_diff = crps_daily - crps_baseline
   )
 
+# CRPSS by horizon (violins)
 crps_skill_23_25_plot <- crps_skill_results%>%
   filter(horizon <= 7 & crps_skill_score > -5)%>%
   # mutate(month = month(date))%>%
@@ -3353,6 +3642,7 @@ geom_violin(aes(group = horizon))+
         strip.text.y = element_text(angle = -90)
   )
 
+# aggregate + median CRPSS by horizon for Mar - Aug forecasts (off season dropped)
 crps_2023_2025 %>%
   inner_join(crps_baseline_mapped, by = "date") %>%
   mutate(month = month(date)) %>%
@@ -3396,6 +3686,7 @@ crps_2023_2025 %>%
 
 
 
+# overall aggregate CRPSS for each model across horizons 1-7
 processed_data <- crps_2023_2025 %>%
   inner_join(crps_baseline_mapped, by = "date") %>%
   mutate(month = month(date)) %>%
@@ -3419,7 +3710,10 @@ processed_data %>%
 
 ### ME + Bias 23 - 25
 
+Error stats by horizon (ME, MAE, RMSE) using the ensemble mean for each forecast.
+
 ```{r, fig.dim=c(6, 3), message = FALSE}
+# error stats by horizon + model
 bias_by_horizon_toc_23_25 <- plot_data_23_25 %>%  
   filter(horizon %in% 1:7) %>% 
   group_by(date, date_24h, horizon, mean_TOC, model) %>%
@@ -3435,6 +3729,7 @@ bias_by_horizon_toc_23_25 <- plot_data_23_25 %>%
   mutate(model = factor(model, levels = c("DOY + Q Model","DOY + Q + SWE 7d Model", "DOY + Q + SWE 14d Model"))) # Ensure the model factor levels are in the desired order)
 
 #me_23_25_plot <-
+  # error by horizon, one panel per model (currently plotting RMSE)
   ggplot(bias_by_horizon_toc_23_25, aes(x = horizon, y = RMSE)) +
   geom_point(fill = "steelblue") +
   #geom_hline(yintercept = 0, linetype = "dashed") +
@@ -3461,6 +3756,7 @@ ggsave(
   dpi = 300
 )
 
+# median CRPS by horizon + model
 crps_2023_2025%>%summarise(median_crps = median(crps_daily), .by = c("model", "horizon"))%>%
   ggplot(., aes(x = horizon, y = median_crps, color = model))+
   geom_point()
@@ -3468,7 +3764,11 @@ crps_2023_2025%>%summarise(median_crps = median(crps_daily), .by = c("model", "h
 ```
 
 ## 23-25 bias and CRPS plots together
+
+Stack the CRPS + CRPSS figures into one.
+
 ```{r}
+# CRPS (top) + CRPSS (bottom) with one title
 toc_23_25_plot<-  crps_23_25_plot / crps_skill_23_25_plot +
   plot_layout(ncol = 1, guides = "collect") &
   theme(
@@ -3499,6 +3799,7 @@ Just look at CRPS scores for June only
 
 ```{r, fig.dim=c(6, 3), message = FALSE}
 
+# same CRPS calculation as above but only for forecasts made in June
 crps_2023_2025_june <- map(seq(1:7),
     ~ toc_q_swe %>% 
       filter(month(date) == 6) %>%
@@ -3533,6 +3834,7 @@ crps_2023_2025_june <- map(seq(1:7),
     model = factor(model, levels = c("DOY + Q Model", "DOY + Q + SWE 7d Model", "DOY + Q + SWE 14d Model")), # Ensure the model factor levels are in the desired order
   horizon_label = if_else(horizon == 1, "1 Day",paste(horizon,"Days")))
 
+# CRPS by horizon (June)
 crps_2023_2025_june_plot <- ggplot(crps_2023_2025_june, aes(x = horizon, y = crps_daily)) +
   geom_boxplot(aes(group = horizon)) +
   #geom_dotplot( aes(fill = model, group = horizon),binaxis = "y", stackdir = "center", dotsize = 0.5, position = position_dodge(width = 0.5)) +
@@ -3558,6 +3860,7 @@ ggsave(
   dpi = 300
 )
 
+# error stats by horizon + model (June)
 bias_by_horizon_toc_23_25_june <- plot_data_23_25 %>%  
   filter(horizon %in% 1:7 & month(date) == 6) %>% 
   group_by(date, date_24h, horizon, mean_TOC, model) %>%
@@ -3572,6 +3875,7 @@ bias_by_horizon_toc_23_25_june <- plot_data_23_25 %>%
   )%>%
   mutate(model = factor(model, levels = c("DOY + Q Model", "DOY + Q + SWE 7d Model", "DOY + Q + SWE 14d Model"))) # Ensure the model factor levels are in the desired order)r)
 
+# mean error by horizon (June)
 bias_by_horizon_toc_23_25_june_plot <- ggplot(bias_by_horizon_toc_23_25_june, aes(x = horizon, y = ME)) +
   geom_col(fill = "steelblue") +
   geom_hline(yintercept = 0, linetype = "dashed") +
@@ -3591,6 +3895,7 @@ bias_by_horizon_toc_23_25_june_plot <- ggplot(bias_by_horizon_toc_23_25_june, ae
   )
 
 
+# CRPSS by horizon (June)
 crps_skill_23_25_june_plot <- crps_skill_results%>%
   filter(horizon <= 7 & month(date) == 6)%>%
 ggplot(., aes(x = horizon, y = crps_skill_score))+
@@ -3617,6 +3922,7 @@ geom_violin(aes(group = horizon))+
         strip.text.y = element_text(angle = -90)
   )
 
+# stack CRPS, mean error + CRPSS for June
 june_23_25_analysis_plot <-   crps_2023_2025_june_plot + bias_by_horizon_toc_23_25_june_plot + crps_skill_23_25_june_plot +
   plot_layout(ncol = 1) +
   plot_annotation(
@@ -3644,6 +3950,7 @@ We will test how error metrics change when we use the forecasted Q and SWE value
 
 ```{r}
 
+# 'Observed' case: GAM predictions using observed flow + SWE/melt for each day in 2023-2025 (no forecasts)
 actual_23_25 <- flow_data  %>%
   filter(between(date, min(fc_intake$date, na.rm = T), max(fc_intake$date, na.rm = T)))%>%
   rename(canyon_mouth_cfs = canyon_mouth_cfs_obs) %>%
@@ -3660,6 +3967,7 @@ actual_23_25 <- flow_data  %>%
                             labels = c("DOY + Q Model", "DOY + Q + SWE 14d Model", "DOY + Q + SWE 7d Model")))%>%
   filter(!is.na(mean_TOC))
 
+# error metrics for the observed case, repeated for horizons 0-7 so it plots as a flat reference
 actual_23_25_metrics <- actual_23_25 %>% 
   group_by(model) %>% 
   summarize(
@@ -3676,6 +3984,7 @@ actual_23_25_metrics <- actual_23_25 %>%
   pivot_longer(cols = c(ME, MAE, RMSE,bias), names_to = "metric", values_to = "value")
 
 
+# 'HEFS' case: ensemble mean HEFS flow with observed SWE/melt on the date being forecast
 hefs_real_swe_23_25 <- forecasted_q_vert%>%
   filter(!is.na(canyon_mouth_cfs)) %>% 
   select(date, date_24h, canyon_mouth_cfs)  %>% 
@@ -3708,6 +4017,7 @@ hefs_real_swe_23_25 <- forecasted_q_vert%>%
   bind_rows(actual_23_25_metrics %>%filter(horizon == 0))
 
  
+# 'SWE' case: observed flow on the date being forecast, SWE/melt as known on the forecast date (shifted by horizon)
  real_flow_cont_swe_23_25 <- map(1:7, ~ {
   snotel %>%
     select(date, swe_pca, melt_rate_14d, melt_rate_7d) %>%
@@ -3752,6 +4062,7 @@ hefs_real_swe_23_25 <- forecasted_q_vert%>%
   bind_rows(actual_23_25_metrics %>%filter(horizon == 0))
 
  
+# 'HEFS & SWE' case: the full forecast setup (HEFS flow + SWE/melt as of the forecast date)
 hefs_swe_23_25 <- plot_data_23_25%>%
   group_by(model, horizon) %>%
   summarize(
@@ -3767,6 +4078,7 @@ hefs_swe_23_25 <- plot_data_23_25%>%
 
 # make a plot with horizon on the X axis and error metric on the Y axis, faceted by model. actual data will be a line and forecasted data will be points colored by horizon
  
+# labels for the facets (metrics + model names)
 panel_labels <- c(
   "RMSE" = "RMSE ~ TOC ~ (mg ~ L^-1)",
   "MAE"  = "MAE ~ TOC ~ (mg ~ L^-1)",
@@ -3813,8 +4125,11 @@ ggplot(actual_23_25_metrics, aes(x = horizon, y = value)) +
 
 ## TS Space
 
+Each forecast is drawn as a short line with the 10th-90th percentile range of the ensemble as a ribbon, against observed intake TOC, for each year 2023-2025.
+
 ```{r}
 
+# forecast dataset with SWE/melt on the forecast date + predictions from all 3 models
 all_23_25 <- forecasted_q_vert%>%
   filter(!is.na(canyon_mouth_cfs)) %>% 
   select(date, date_24h, canyon_mouth_cfs)  %>% 
@@ -3829,6 +4144,7 @@ all_23_25 <- forecasted_q_vert%>%
          pred_doy_swe_7 = as.numeric(predict(q_doy_swe_7d, .)))
 
 
+# summarize the ensemble: median + 10th/90th percentile for each forecast + target date
 real_time_preds_23_25 <- all_23_25 %>%
   #filter(date >= "2026-04-10"& date <= max(new_toc$date))%>%
   pivot_longer(cols = c(pred_doy_int, pred_doy_swe, pred_doy_swe_7),
@@ -3846,6 +4162,7 @@ real_time_preds_23_25 <- all_23_25 %>%
   ), 
   model = factor(model, levels = c("DOY + Q Model", "DOY + Q + SWE 14d Model", "DOY + Q + SWE 7d Model")))
 
+# one plot per year (Mar 1 - Jul 15 forecasts), observed TOC in black
 plots <- map(2023:2025, function(year){
   
  start_date <- as.Date(paste0(year, "-03-01"))
@@ -3888,6 +4205,7 @@ filter(between(date, ymd(paste0(year,"-03-01")), ymd(paste0(year, "-07-15")))) %
     subtitle = "Shaded area represents 10th-90th percentile range of ensemble predictions"
   )
 })
+# stack the 3 years
 wrap_plots(plots, ncol = 1) + plot_annotation(title = "Poudre River Intake TOC Forecasts vs. Observed Values: 2023-2025", theme = theme(plot.title = element_text(size = 16, face = "bold", hjust = 0.5)))
 ```
 
@@ -3895,7 +4213,11 @@ wrap_plots(plots, ncol = 1) + plot_annotation(title = "Poudre River Intake TOC F
 # Forecast on 2026 data
 
 ## Read in TOC data
+
+2026 intake TOC from the Poudre_RWSS_TOC spreadsheet.
+
 ```{r}
+# 2026 TOC (Corrected Result = mean_TOC)
 new_toc <- read_xlsx(here("data/raw/fc_intake_data/Poudre_RWSS_TOC.xlsx"))%>%
   select(date = `Sampled Date` , 
          mean_TOC = `Corrected Result`)%>%
@@ -3908,10 +4230,14 @@ new_toc <- read_xlsx(here("data/raw/fc_intake_data/Poudre_RWSS_TOC.xlsx"))%>%
 
 ## Read in new Snotel
 
+Re-download SNOTEL so it includes 2026, project it onto the saved PCA and calculate the melt rates the same way as for the training data. Water year columns get added for the plots.
+
 ```{r}
+# saved PCA from the training data
 swe_pca <- read_rds(here("data/derived/models/TOC_intake/SWE_PCA_v2026-02-18.rds"))
 
 
+# download SNOTEL, one column per site, then project onto the PCA (PC1 only)
 new_snotel <- snotel_download(site_id = snotel_sites$site_id,
                               internal = TRUE,
                               metric = TRUE)  %>% 
@@ -3928,6 +4254,7 @@ new_snotel <- snotel_download(site_id = snotel_sites$site_id,
   mutate(swe_pca = predict(swe_pca, .)[,"PC1"]) %>% 
   select(date, swe_pca)
 
+# melt rates (same calculation as before) + water year + water year doy
 snotel_melt <- new_snotel %>% 
   # calculate 14-day melt
   arrange(date) %>% 
@@ -3953,6 +4280,7 @@ snotel_melt <- new_snotel %>%
          wy_doy = if_else(doy >= 274, doy - 273, doy + 92), 
          wyear = if_else(doy >= 274, year + 1, year))
 
+# 2026 only, for the forecasts
 new_snotel_melt <- snotel_melt %>%
   select(date, swe_pca, melt_rate_14d, melt_rate_7d)%>%
   filter(year(date) == 2026)
@@ -3960,8 +4288,11 @@ new_snotel_melt <- snotel_melt %>%
 
 ### Plots of 2026 conditions 
 
+2026 vs 2023-2025: the 7 day SWE melt rate across the water year, then a 3 panel figure of intake TOC, SWE melt rate + canyon mouth flow (Jan - Jul).
+
 ```{r}
 
+# 7 day melt rate by water year day (earlier years in grey, 2026 in pink)
 ggplot(snotel_melt, aes(x = wy_doy, y = melt_rate_7d)) +
   # geom_point(
   #   data = ~filter(.x, wyear != 2026),
@@ -4096,7 +4427,10 @@ ggsave(
 ## Get HEFs forecast for 2026
 
 
+HEFS forecasts for Mar 1 - May 23 2026. The code to pull them is commented out since it was already run and saved to a parquet file, so this just reads the saved file back in.
+
 ```{r}
+# code used to pull + save the 2026 HEFS ensembles (commented out)
 # Import functions
 # source(here("src/hefs/get_hefs_ensembles_cbrfc.R"))
 # 
@@ -4133,6 +4467,9 @@ forecasted_q_vert_26 <- forecasted_q_26 %>%
 ```
 
 ### Create an example plot to show the 7 day forecast on 5/10/26
+
+HEFS forecast issued 5/10/26 for 5/10 - 5/20 (median, 10th-90th percentile, min + max across members) vs observed flow.
+
 ```{r}
 example_plot_data_26 <- forecasted_q_vert_26 %>% 
   filter(date == "2026-05-10" & date_24h >= "2026-05-10" & date_24h <= "2026-05-20")%>%
@@ -4147,6 +4484,7 @@ example_plot_data_26 <- forecasted_q_vert_26 %>%
     )
   
   
+# ribbon = 10th-90th percentile, dashed = min/max, blue = ensemble median, pink = observed flow
 ggplot(example_plot_data_26, aes(x = date_24h)) +
   geom_ribbon(aes(ymin = q10, ymax = q90), fill = "lightblue", alpha = 0.5) +
   geom_line(aes(y = median), color = "blue", size = 1.5) +
@@ -4167,14 +4505,17 @@ ggplot(example_plot_data_26, aes(x = date_24h)) +
 
 ## Create datasets to forecast on
 
+Same as the 2023-2025 setup but for 2026.
+
 ```{r}
-# join with location data, and reduce columns
+# join TOC dates to the HEFS ensemble members, and reduce columns
 toc_q_26 <- left_join(new_toc, forecasted_q_vert_26,
                    relationship = "one-to-many") %>%
   filter(!is.na(canyon_mouth_cfs)) %>% 
   select(date, date_24h, year, canyon_mouth_cfs)  %>% 
   mutate(doy = yday(date_24h))
 
+# add snowpack + melt rate
 toc_q_swe_26 <- left_join(toc_q_26, new_snotel_melt) %>%
   filter(!is.na(swe_pca)) %>% 
   select(date, date_24h, year, canyon_mouth_cfs, swe_pca, melt_rate_14d, melt_rate_7d)  %>% 
@@ -4186,13 +4527,17 @@ toc_q_swe_26 <- left_join(toc_q_26, new_snotel_melt) %>%
 
 ## Apply Models
 
+Apply the 3 GAMs to the 2026 datasets and summarize the ensemble (median + 10th - 90th percentile) like for 2023-2025.
+
 ```{r}
+# predictions for each ensemble member + horizon (wide, one column per model)
 toc_preds_swe_preds_26 <- toc_q_swe_26 %>% 
   mutate(horizon = as.integer(date_24h - date))%>%
   mutate(pred_doy_int = as.numeric(predict(q_doy_int, .)),
          pred_doy_swe = as.numeric(predict(q_doy_swe, .)), 
          pred_doy_swe_7 = as.numeric(predict(q_doy_swe_7d, .)))
 
+# same predictions in long format with observed TOC joined in, keeping 1-7 day horizons
 plot_data_26 <- toc_q_swe_26 %>% 
   mutate(horizon = as.integer(date_24h - date))%>%
   mutate(
@@ -4228,8 +4573,11 @@ plot_data_sum_26 <- plot_data_26 %>%
 
 ## Calculate GAM results on observed values and make it ready for plotting
 
+GAM predictions using observed flow + SWE/melt (no forecasts), labeled 'Observed' so it can be added as its own row in the plots below.
+
 ```{r}
 
+# observed inputs -> GAM predictions for each day with TOC in 2026
 actual_2026 <- flow_data  %>%
   filter(between(date, min(new_toc$date, na.rm = T), max(new_toc$date, na.rm = T)))%>%
   rename(canyon_mouth_cfs = canyon_mouth_cfs_obs) %>%
@@ -4254,7 +4602,11 @@ actual_2026 <- flow_data  %>%
 ## Plot 2026 results
 
 ### Obs vs pred
+
+Obs vs pred for 2026 at the 1, 3 + 7 day horizons (colored by date) with the 10th - 90th percentile range of the ensemble.
+
 ```{r}
+# median of the ensemble vs observed TOC, error bars = 10th - 90th percentile
 plot_data_sum_26%>%
   filter(horizon_label %in% c("1 Day","3 Days", "7 Days"))%>%
 ggplot(., aes(x = mean_TOC, y = med_pred, color = date)) + 
@@ -4292,7 +4644,10 @@ ggsave(here("docs/uclp_dss/figs/paper_figs/", "toc_forecast_2026_137_pres.png"),
 ```
 ### Adding in actual
 
+Same plot with an extra 'Observed' row (GAM run on observed inputs) for reference.
+
 ```{r}
+# same plot with the observed inputs row added in
 plot_data_sum_26%>%
   filter(horizon_label %in% c("1 Day","3 Days", "7 Days"))%>%
   bind_rows(actual_2026 %>%select(mean_TOC, date, model, horizon_label, med_pred = pred))%>%
@@ -4335,6 +4690,7 @@ ggsave(here("docs/uclp_dss/figs/paper_figs/", "toc_forecast_2026_137_pres_actual
 ### TOC Forecast CRPS 2026
 
 ```{r, fig.dim=c(6, 3), message = FALSE}
+# CRPS for each model + horizon in 2026 (same approach as 2023-2025, normal dist from the ensemble mean + sd)
 crps_toc_26 <- map(seq(1:7),
     ~ toc_preds_swe_preds_26 %>% 
       mutate(date = date + days(.x-1)) %>% 
@@ -4370,6 +4726,7 @@ crps_toc_26 <- map(seq(1:7),
   model = factor(model, levels = c("DOY + Q Model", "DOY + Q + SWE 14d Model", "DOY + Q + SWE 7d Model")))
 
 
+# CRPS by horizon, one panel per model
 crps_toc_26_plot <- ggplot(crps_toc_26, aes(x = horizon, y = crps_daily)) +
   geom_boxplot(aes(group = horizon)) +
   #geom_dotplot( aes(fill = model, group = horizon),binaxis = "y", stackdir = "center", dotsize = 0.5, position = position_dodge(width = 0.5)) +
@@ -4393,8 +4750,11 @@ ggsave(here("docs/uclp_dss/figs/paper_figs/", "toc_crps_2026.png"),
 ```
 ### CRPSS 2026
 
+CRPS skill score vs a day of year TOC climatology. This baseline uses all of the years (the 2023-2025 exclusion is commented out).
+
 ```{r}
 
+# baseline - mean + sd of TOC by day of year (all years)
 TOC_baseline <- all_data%>%
   #filter(!between(year, 2023, 2025))%>%
   group_by(doy) %>%
@@ -4409,6 +4769,7 @@ TOC_baseline <- all_data%>%
 
 
 
+# CRPS of the baseline on each 2026 TOC date
 crps_baseline_mapped <- new_toc %>%
   select(date, mean_TOC) %>%
   mutate(doy = yday(date)) %>%
@@ -4428,6 +4789,7 @@ crps_skill_results <- crps_toc_26%>%
     crps_raw_diff = crps_daily - crps_baseline
   )
 
+# CRPSS by horizon (violins)
 crps_skill_2026_plot <- crps_skill_results%>%
   filter(horizon <= 7 & crps_skill_score > -5)%>%
   # mutate(month = month(date))%>%
@@ -4459,6 +4821,7 @@ geom_violin(aes(group = horizon))+
 
 ```{r }
 
+# error stats by horizon + model (ensemble mean vs observed)
 bias_by_horizon_toc_26 <- plot_data_26 %>%  
   filter(horizon %in% 1:7) %>% 
   group_by(date, date_24h, horizon, mean_TOC, model) %>%
@@ -4472,6 +4835,7 @@ bias_by_horizon_toc_26 <- plot_data_26 %>%
     .groups = "drop"
   )
 
+# mean error by horizon
 bias_by_horizon_toc_26_plot <- ggplot(bias_by_horizon_toc_26, aes(x = horizon, y = ME)) +
   geom_col(fill = "steelblue") +
   geom_hline(yintercept = 0, linetype = "dashed") +
@@ -4494,6 +4858,7 @@ bias_by_horizon_toc_26_plot <- ggplot(bias_by_horizon_toc_26, aes(x = horizon, y
 
 ```{r}
 
+# CRPS (top) + CRPSS (bottom) for 2026
 crps_toc_26_plot + crps_skill_2026_plot + 
   plot_layout(ncol = 1, guides = "collect") &
   theme(
@@ -4518,8 +4883,11 @@ ggsave(here("docs/uclp_dss/figs/paper_figs/", "toc_crps_me_2026.png"),
 
 ## Plot of Forecasts vs actual over TS space
 
+Same forecast vs observed figure as for 2023-2025 but for spring 2026 (DOY + Q + 14 day melt and DOY + Q models only).
+
 ```{r}
 
+# predictions for every ensemble member + horizon (7 days or less)
 all_2026 <- forecasted_q_vert_26%>%
   filter(!is.na(canyon_mouth_cfs)) %>% 
   select(date, date_24h, canyon_mouth_cfs)  %>% 
@@ -4535,6 +4903,7 @@ all_2026 <- forecasted_q_vert_26%>%
   filter(horizon <= 7)
 
 
+# median + 10th/90th percentile of the ensemble for each forecast + target date
 real_time_preds_2026 <- all_2026 %>%
   #filter(date >= "2026-04-10"& date <= max(new_toc$date))%>%
   pivot_longer(cols = c(pred_doy_int, pred_doy_swe, pred_doy_swe_7),
@@ -4552,6 +4921,7 @@ real_time_preds_2026 <- all_2026 %>%
   ), 
   model = factor(model, levels = c("DOY + Q Model", "DOY + Q + SWE 14d Model", "DOY + Q + SWE 7d Model")))
 
+# each forecast = a line + ribbon colored by the date it was issued, observed TOC in black
 real_time_preds_2026 %>%
   filter(model %in% c( "DOY + Q + SWE 14d Model", "DOY + Q Model") & date_24h <= max(new_toc$date) + days(7))%>%
   ggplot(aes(x = date_24h, y = med_pred)) +
@@ -4584,7 +4954,10 @@ real_time_preds_2026 %>%
 
 We will test how error metrics change when we use the forecasted Q and SWE values as inputs to the model, instead of the observed Q and SWE values. This will give us a sense of how much error is being introduced into the TOC forecasts by using forecasted inputs, which is important for understanding how these models might perform in real-time forecasting scenarios where we don't have access to observed future Q and SWE.
 
+(The objects in this chunk get remade in the cleaned up sections below, so those later versions are the ones used in the final plot.)
+
 ```{r}
+# 'Observed' case: GAM predictions using observed flow + SWE/melt
 actual_2026 <- flow_data  %>%
   filter(between(date, min(new_toc$date, na.rm = T), max(new_toc$date, na.rm = T)))%>%
   rename(canyon_mouth_cfs = canyon_mouth_cfs_obs) %>%
@@ -4601,6 +4974,7 @@ actual_2026 <- flow_data  %>%
                             labels = c("DOY + Q Model", "DOY + Q + SWE 14d Model", "DOY + Q + SWE 7d Model")))%>%
   filter(!is.na(mean_TOC))
 
+# error metrics for the observed case, repeated for horizons 0-7 so it plots as a flat reference
 actual_2026_metrics <- actual_2026 %>% 
   group_by(model) %>% 
   summarize(
@@ -4616,6 +4990,7 @@ actual_2026_metrics <- actual_2026 %>%
   mutate(horizon = rep(0:7, times = n()/7))%>%
   pivot_longer(cols = c(ME, MAE, RMSE,bias), names_to = "metric", values_to = "value")
  
+# 'SWE' case: observed flow on the date being forecast, SWE/melt as known on the forecast date (shifted by horizon)
  real_flow_cont_swe <- map(1:7, ~ {
   new_snotel_melt %>%
     select(date, swe_pca, melt_rate_14d, melt_rate_7d) %>%
@@ -4660,6 +5035,7 @@ actual_2026_metrics <- actual_2026 %>%
    pivot_longer(cols = c(ME, MAE, RMSE, bias), names_to = "metric", values_to = "value")%>%
   bind_rows(actual_2026_metrics %>%filter(horizon == 0))
 
+# 'HEFS' case: ensemble mean HEFS flow with observed SWE/melt on the date being forecast
  hefs_real_swe <- left_join(new_toc, forecasted_q_vert_26,
                    relationship = "one-to-many") %>%
   filter(!is.na(canyon_mouth_cfs)) %>% 
@@ -4694,6 +5070,7 @@ actual_2026_metrics <- actual_2026 %>%
 
  
  
+# 'HEFS & SWE' case: ensemble mean HEFS flow + SWE/melt as of the forecast date
 hefs_swe_26 <- left_join(new_toc, forecasted_q_vert_26,
                    relationship = "one-to-many") %>%
   filter(!is.na(canyon_mouth_cfs)) %>% 
@@ -4732,8 +5109,12 @@ hefs_swe_26 <- left_join(new_toc, forecasted_q_vert_26,
 ```
 
 ### Real Data (no forecasts no nothin)
+
+Error metrics when everything is observed (no forecasts). This is the 'Observed' line in the final plot.
+
 ```{r}
 
+# observed flow + SWE/melt for each day in the TOC date range (+/- 1 day)
 actual_2026 <- flow_data  %>%
   filter(between(date, min(new_toc$date, na.rm = T) - days(1), max(new_toc$date, na.rm = T) + days(1)))%>%
   rename(canyon_mouth_cfs = canyon_mouth_cfs_obs) %>%
@@ -4741,6 +5122,7 @@ actual_2026 <- flow_data  %>%
   mutate(doy = yday(date))%>%
   left_join(new_toc %>% select(date, mean_TOC), by = "date")
 
+# predict with all 3 GAMs, drop days without TOC, calculate error metrics, repeat for horizons 0-7 (flat reference line)
 actual_2026_metrics <- actual_2026 %>% 
   mutate(pred_doy_int = as.numeric(predict(q_doy_int, .)),
          pred_doy_swe = as.numeric(predict(q_doy_swe, .)), 
@@ -4773,8 +5155,11 @@ actual_2026_metrics <- actual_2026 %>%
 ### HEFS Forecasted Flow
 
 
+'HEFS' case: ensemble mean HEFS flow with observed SWE/melt on the date being forecast.
+
 ```{r}
 
+# ensemble mean flow by forecast/target date -> join SWE/melt + TOC on the target date -> predict -> error metrics by model + horizon (1-7), then add the horizon 0 observed row
 hefs_real_swe_2026 <- forecasted_q_vert_26 %>%
   filter(!is.na(canyon_mouth_cfs)) %>% 
   select(date, date_24h, canyon_mouth_cfs)  %>% 
@@ -4811,8 +5196,11 @@ hefs_real_swe_2026 <- forecasted_q_vert_26 %>%
 
 ### Now real flow + fixed SWE
 
+'SWE' case: observed flow on the date being forecast but SWE/melt as known on the forecast date. Isolates the error from not knowing future snowpack.
+
 ```{r}
 
+# shift each date forward by horizon (1-7), join observed flow + TOC on the target date, predict + calculate error metrics
 real_flow_cont_swe <- new_snotel_melt %>%
   select(date, swe_pca, melt_rate_14d, melt_rate_7d) %>%
   cross_join(tibble(horizon = 1:7)) %>%
@@ -4857,8 +5245,11 @@ real_flow_cont_swe <- new_snotel_melt %>%
 
 ### Finally, HEFS flow + SWE
 
+'HEFS & SWE' case: the full forecast setup, HEFS flow + SWE/melt as of the forecast date.
+
 ```{r}
 
+# ensemble mean HEFS flow + SWE/melt on the forecast date -> predict -> error metrics by model + horizon
 hefs_swe_26 <-  forecasted_q_vert_26 %>%
   filter(!is.na(canyon_mouth_cfs)) %>% 
   select(date, date_24h, canyon_mouth_cfs)  %>% 
@@ -4896,7 +5287,12 @@ hefs_swe_26 <-  forecasted_q_vert_26 %>%
 
 
 
+### RMSE by Horizon: All Models
+
+RMSE of the TOC forecast by horizon for each input case (Observed, HEFS, SWE, HEFS & SWE). Line type is the GAM.
+
 ```{r}
+# facet labels for the error metrics (not used right now, the facet_wrap line below is commented out)
 panel_labels <- c(
   "RMSE" = "RMSE ~ TOC ~ (mg ~ L^-1)",
   "ME"   = "ME ~ TOC ~ (mg ~ L^-1)",
@@ -4904,6 +5300,7 @@ panel_labels <- c(
   "bias" = "Bias ~ TOC ~ (mg ~ L^-1)"
 )
 
+# RMSE by horizon for each input case (SWE line leaves out the DOY + Q model since it doesn't use SWE)
  ggplot(actual_2026_metrics%>%filter(metric == "RMSE"), aes(x = horizon, y = value, linetype = model)) +
   geom_line(data = actual_2026_metrics%>%filter(metric == "RMSE"), aes(color = "Observed"), linewidth = 1.1) +
    geom_point(data = actual_2026_metrics%>%filter(metric == "RMSE"), aes(color = "Observed"), size = 2) +
@@ -4961,8 +5358,12 @@ ggsave(here("docs/uclp_dss/figs/paper_figs/", "toc_error_metrics_2026.png"),
        dpi = 300)
 ```
 
+### RMSE by Horizon: SWE Models Only
+
+Same plot but only the 7 + 14 day melt models, one panel per model (y axis zoomed in).
+
 ```{r}
-# remake the plot above but only with DOY + Q + SWE 14d model
+# remake the plot above but only with the DOY + Q + SWE 7d and 14d models
  ggplot(actual_2026_metrics%>%filter(metric == "RMSE"& model %in%  c("DOY + Q + SWE 7d Model", "DOY + Q + SWE 14d Model")), aes(x = horizon, y = value)) +
   geom_line(data = actual_2026_metrics%>%filter(metric == "RMSE"& model %in%  c("DOY + Q + SWE 7d Model", "DOY + Q + SWE 14d Model")), aes(color = "Observed"), linewidth = 1.1) +
    geom_point(data = actual_2026_metrics%>%filter(metric == "RMSE"& model %in%  c("DOY + Q + SWE 7d Model", "DOY + Q + SWE 14d Model")), aes(color = "Observed"), size = 2) +
