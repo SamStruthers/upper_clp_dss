@@ -1,0 +1,55 @@
+# TEMPLATE — Stage B handoff forecast LSTM. Not runnable yet: variable names depend on
+# gate checks (MultiMet zarr names) and ForecastArchiveDataset. Dates come from splits.yml
+# and are checked by clp_q.splits before training.
+experiment_name: stageB_forecast_{random_name}
+run_dir: ../../../data/discharge_forecast/runs   # relative to this file; train.py resolves it
+dataset: clp_forecast
+data_dir: ../../../data/discharge_forecast/nh
+train_basin_file: ../../../data/discharge_forecast/basin_lists/snow_global.txt
+validation_basin_file: ../../../data/discharge_forecast/basin_lists/snow_global.txt
+test_basin_file: ../../../data/discharge_forecast/basin_lists/snow_global.txt
+
+train_start_date: 01/10/2000
+train_end_date: 30/09/2016
+validation_start_date: 01/10/2016
+validation_end_date: 30/09/2022
+# test dates intentionally omitted; only scripts/04_evaluate/99_final_test.py sets them
+
+device: mps            # benchmark against cpu
+seed:                  # set per seed by train.py
+
+model: handoff_forecast_lstm
+head: cmal             # probabilistic output is a v1 requirement
+n_distributions: 3
+n_samples: 100
+negative_sample_handling: truncate
+hidden_size: 128
+output_dropout: 0.3
+initial_forget_bias: 3
+state_handoff_network: {type: fc, hiddens: [128], activation: tanh, dropout: 0.0}
+
+seq_length: 373        # 365 hindcast + 8 forecast steps (D..D+7)
+forecast_seq_length: 8
+predict_last_n: 8
+timestep_counter: true
+
+loss: CMALLoss
+target_variables: [streamflow, streamflow_melt]   # streamflow_melt = NaN outside Mar 16 - Jul 10 (target date)
+target_loss_weights: [0.5, 0.5]
+optimizer: Adam
+learning_rate: {0: 1.0e-3, 20: 5.0e-4}
+batch_size: 256
+epochs: 30
+clip_gradient_norm: 1
+validate_every: 1
+metrics: [NSE, KGE]
+save_validation_results: true
+save_all_output: true
+
+# Hindcast lags come from config/latency.yml via clp_q.timeline (L2); names below are
+# placeholders for the generated `_shiftN` columns.
+lagged_features: {}     # filled by train.py
+hindcast_inputs: []     # filled by train.py: ERA5-Land(_shift6), IMERG(_shift1), CPC(_shift1), GEFS lead1, streamflow, doy sin/cos
+forecast_inputs: []     # GEFS c00 tmp_2m, apcp, dswrf (archive leads 1-8)
+dynamic_inputs: []      # union, filled by train.py
+static_attributes: []   # elevation, area, slope + training-years climate attributes

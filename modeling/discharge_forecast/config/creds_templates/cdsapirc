@@ -1,0 +1,8 @@
+# Copernicus Climate Data Store (ERA5-Land history for CLAFTCCO + ERA5T in real time).
+# 1. Register / log in:  https://cds.climate.copernicus.eu/
+# 2. Accept the ERA5-Land licence (bottom of the "Download" tab):
+#                        https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land
+# 3. Copy your Personal Access Token from:  https://cds.climate.copernicus.eu/profile
+#    (setup notes: https://cds.climate.copernicus.eu/how-to-api)
+url: https://cds.climate.copernicus.eu/api
+key: YOUR_CDS_PERSONAL_ACCESS_TOKEN

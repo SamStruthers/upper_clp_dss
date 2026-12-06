@@ -1,0 +1,29 @@
+# Basins never used for training, validation or as inputs (PLAN.md §4, leakage L15).
+# Built by scripts/01_data/00_gate_checks.py from NLDI basins vs the CLAFTCCO basin.
+# Rule: drop any Caravan basin whose polygon overlaps the CLP basin, or lies within
+# `buffer_km` of it (shared divides and transbasin import source areas).
+# Also: no other Poudre gauge (USGS or CDSS) is ever an input.
+buffer_km: 10
+
+nested_in_clp:          # polygon inside the CLAFTCCO basin
+  - hysets_06746100     # Joe Wright Creek nr Cameron Pass
+  - camels_06746095     # Joe Wright Creek abv Joe Wright Res
+  - hysets_06748200     # Fall Creek nr Rustic
+  - hysets_06748510     # Little Beaver Creek nr Idylwilde
+  - hysets_06748530     # Little Beaver Creek nr Rustic
+  - hysets_06748600     # South Fork Cache la Poudre nr Rustic
+
+within_buffer:          # shares a divide or is within buffer_km
+  - hysets_06755950
+  - hysets_06755800
+  - hysets_06755000
+  - hysets_06753990
+  - hysets_06753400
+  - hysets_06739500
+  - hysets_06736000
+  - hysets_09058030     # Colorado R headwaters (Grand River Ditch source area)
+  - hysets_06616000     # Michigan R basin (Michigan Ditch source area)
+  - hysets_06614800     # Michigan R nr Cameron Pass
+  - hysets_06615000
+  - hysets_09012500
+  - hysets_06732300

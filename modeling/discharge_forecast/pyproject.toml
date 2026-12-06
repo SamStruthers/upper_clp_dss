@@ -1,0 +1,27 @@
+[project]
+name = "clp-discharge-forecast"
+version = "0.1.0"
+description = "7-day discharge forecast for the Cache la Poudre canyon mouth (NeuralHydrology)"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "neuralhydrology==1.13.0",
+    "pyyaml",
+    "pandas",
+    "xarray",
+    "netCDF4",
+    "zarr",
+    "gcsfs",
+    "requests",
+    "geopandas",
+    "pynhd",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.uv]
+package = false

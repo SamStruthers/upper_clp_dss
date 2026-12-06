@@ -1,0 +1,36 @@
+# Water-year splits, identical for every basin (see PLAN.md §3).
+# WY N runs Oct 1 (N-1) to Sep 30 (N). Do not edit after Stage B CV begins.
+# Training and validation configs are checked against `locked_test`
+# by src/clp_q/splits.py and refused if they touch it.
+#
+# Forecast product: GEFSv12 control member (c00).
+#   reforecast  2000-01-01 .. 2019-12-31 (00Z daily)
+#   operational 2020-09-23 .. present
+#   -> no GEFSv12 forecasts for most of WY2020; those issue dates have no samples.
+
+stage_a:            # optional hindcast-only pretraining (ERA5-Land), ends before any CV year
+  train: [1982, 2012]
+  validation: [2013, 2016]
+
+stage_b:            # handoff forecast LSTM, multi-basin
+  train: [2001, 2016]
+  validation: [2017, 2022]          # WY2020 has no forecasts -> contributes no samples
+  # forward-chaining CV: train WY cv_train_start..train_end, validate on val_wy
+  cv_train_start: 2001
+  cv_folds:
+    - {train_end: 2016, val_wy: 2017}
+    - {train_end: 2017, val_wy: 2018}
+    - {train_end: 2018, val_wy: 2019}
+    - {train_end: 2019, val_wy: 2021}   # first operational-GEFS year
+    - {train_end: 2021, val_wy: 2022}
+
+stage_b_final:
+  train: [2001, 2022]
+
+locked_test:
+  T1: [2023, 2024]    # archive inputs (operational GEFS, revised flow/ERA5-Land)
+  T2: [2025, null]    # as-issued inputs from the live pipeline; null = through present
+
+# Years used for anything "climatological": basin-selection attributes, day-of-year
+# climatology benchmark, season bounds (leakage L5/L6). Must end before the first CV year.
+climatology_years: [1982, 2016]

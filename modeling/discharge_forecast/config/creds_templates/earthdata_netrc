@@ -1,0 +1,6 @@
+# NASA Earthdata login (IMERG Early from GES DISC). netrc format; keep this file chmod 600.
+# 1. Register:   https://urs.earthdata.nasa.gov/users/new
+# 2. Authorize the "NASA GESDISC DATA ARCHIVE" application (one-time):
+#                https://disc.gsfc.nasa.gov/earthdata-login
+# Replace the two placeholders below (no quotes).
+machine urs.earthdata.nasa.gov login YOUR_EARTHDATA_USERNAME password YOUR_EARTHDATA_PASSWORD
